@@ -1,8 +1,8 @@
 use crate::{
-    App, Bounds, DevicePixels, DispatchEventResult, Modifiers, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowHandle, WindowVisibility,
+    App, Bounds, DevicePixels, DispatchEventResult, Modifiers, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+    PromptLevel, RequestFrameOptions, Scene, Size, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowHandle, WindowVisibility,
 };
 use anyhow::{Result, anyhow};
 use raw_window_handle::{HandleError, HasDisplayHandle, HasWindowHandle};
@@ -150,7 +150,6 @@ impl OffscreenControl {
             _ => {}
         }
     }
-}
 }
 
 impl PlatformWindow for OffscreenPlatformWindow {
@@ -360,9 +359,8 @@ impl<V: 'static + crate::Render> OffscreenWindow<V> {
     }
 
     fn run_frame(&self, force: bool, cx: &mut App) -> Result<bool> {
-        crate::AnyWindowHandle::from(self.handle).update(cx, |_, window, cx| {
-            window.draw_offscreen_frame(force, cx)
-        })?;
+        crate::AnyWindowHandle::from(self.handle)
+            .update(cx, |_, window, cx| window.draw_offscreen_frame(force, cx))?;
         if let Some(error) = self.control.take_error() {
             return Err(error);
         }
