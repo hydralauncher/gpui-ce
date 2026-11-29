@@ -120,62 +120,37 @@ impl OffscreenControl {
         self.state.borrow_mut().last_error.take()
     }
 
-    pub(crate) fn resize(&self, size: Size<DevicePixels>, scale_factor: f32) {
-        let (logical, scale, callback) = {
-            let mut state = self.state.borrow_mut();
-            state.size = size;
-            state.scale_factor = scale_factor.max(0.01);
-            (
-                state.logical_size(),
-                state.scale_factor,
-                state.callbacks.resize.take(),
-            )
-        };
-        if let Some(mut callback) = callback {
-            callback(logical, scale);
-            let mut state = self.state.borrow_mut();
-            if state.callbacks.resize.is_none() {
-                state.callbacks.resize = Some(callback);
-            }
-        }
+    pub(crate) fn set_size(&self, size: Size<DevicePixels>, scale_factor: f32) {
+        let mut state = self.state.borrow_mut();
+        state.size = size;
+        state.scale_factor = scale_factor.max(0.01);
     }
 
-    pub(crate) fn dispatch(&self, event: PlatformInput) -> DispatchEventResult {
-        {
-            let mut state = self.state.borrow_mut();
-            match &event {
-                PlatformInput::MouseMove(event) => {
-                    state.mouse_position = event.position;
-                    state.modifiers = event.modifiers;
-                }
-                PlatformInput::MouseDown(event) => {
-                    state.mouse_position = event.position;
-                    state.modifiers = event.modifiers;
-                }
-                PlatformInput::MouseUp(event) => {
-                    state.mouse_position = event.position;
-                    state.modifiers = event.modifiers;
-                }
-                PlatformInput::ScrollWheel(event) => {
-                    state.mouse_position = event.position;
-                    state.modifiers = event.modifiers;
-                }
-                PlatformInput::KeyDown(event) => state.modifiers = event.keystroke.modifiers,
-                PlatformInput::KeyUp(event) => state.modifiers = event.keystroke.modifiers,
-                _ => {}
-            }
-        }
-        let callback = self.state.borrow_mut().callbacks.input.take();
-        let Some(mut callback) = callback else {
-            return DispatchEventResult::default();
-        };
-        let result = callback(event);
+    pub(crate) fn record_input(&self, event: &PlatformInput) {
         let mut state = self.state.borrow_mut();
-        if state.callbacks.input.is_none() {
-            state.callbacks.input = Some(callback);
+        match event {
+            PlatformInput::MouseMove(event) => {
+                state.mouse_position = event.position;
+                state.modifiers = event.modifiers;
+            }
+            PlatformInput::MouseDown(event) => {
+                state.mouse_position = event.position;
+                state.modifiers = event.modifiers;
+            }
+            PlatformInput::MouseUp(event) => {
+                state.mouse_position = event.position;
+                state.modifiers = event.modifiers;
+            }
+            PlatformInput::ScrollWheel(event) => {
+                state.mouse_position = event.position;
+                state.modifiers = event.modifiers;
+            }
+            PlatformInput::KeyDown(event) => state.modifiers = event.keystroke.modifiers,
+            PlatformInput::KeyUp(event) => state.modifiers = event.keystroke.modifiers,
+            _ => {}
         }
-        result
     }
+}
 }
 
 impl PlatformWindow for OffscreenPlatformWindow {
@@ -385,8 +360,9 @@ impl<V: 'static + crate::Render> OffscreenWindow<V> {
     }
 
     fn run_frame(&self, force: bool, cx: &mut App) -> Result<bool> {
-        self.handle
-            .update(cx, |_, window, cx| window.draw_offscreen_frame(force, cx))?;
+        crate::AnyWindowHandle::from(self.handle).update(cx, |_, window, cx| {
+            window.draw_offscreen_frame(force, cx)
+        })?;
         if let Some(error) = self.control.take_error() {
             return Err(error);
         }
@@ -395,13 +371,17 @@ impl<V: 'static + crate::Render> OffscreenWindow<V> {
 
     /// Changes the size of the drawing target and the scale factor.
     pub fn resize(&self, size: Size<DevicePixels>, scale_factor: f32, cx: &mut App) {
-        self.control.resize(size, scale_factor);
-        let _ = self.handle.update(cx, |_, window, _| window.refresh());
+        self.control.set_size(size, scale_factor);
+        let _ = crate::AnyWindowHandle::from(self.handle)
+            .update(cx, |_, window, cx| window.bounds_changed(cx));
     }
 
     /// Delivers an input event to the window's view.
-    pub fn dispatch(&self, event: PlatformInput) -> DispatchEventResult {
-        self.control.dispatch(event)
+    pub fn dispatch(&self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        self.control.record_input(&event);
+        crate::AnyWindowHandle::from(self.handle)
+            .update(cx, |_, window, cx| window.dispatch_event(event, cx))
+            .unwrap_or_default()
     }
 }
 
