@@ -30,7 +30,10 @@ mod buffers;
 mod drawing;
 mod filters;
 mod frame;
-#[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+#[cfg(all(
+    any(feature = "offscreen-renderer", feature = "test-support"),
+    not(target_family = "wasm")
+))]
 mod headless;
 mod path_types;
 mod pipelines;
@@ -40,7 +43,10 @@ mod settings;
 mod surfaces;
 mod target;
 
-#[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+#[cfg(all(
+    any(feature = "offscreen-renderer", feature = "test-support"),
+    not(target_family = "wasm")
+))]
 pub use headless::WgpuHeadlessRenderer;
 use pipelines::WgpuPipelines as ShaderPipelines;
 use resources::{GlobalBufferLayout, ResourceMetadata, WgpuResources};
@@ -280,7 +286,10 @@ impl WgpuRenderer {
         frame::render_to_view(self, scene, frame_view, None).is_some()
     }
 
-    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    #[cfg(all(
+        any(feature = "offscreen-renderer", feature = "test-support"),
+        not(target_family = "wasm")
+    ))]
     fn render_to_view_with_readback(
         &mut self,
         scene: &Scene,
