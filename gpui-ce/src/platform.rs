@@ -1,6 +1,7 @@
 mod app_menu;
 mod keyboard;
 mod keystroke;
+mod offscreen;
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]
 #[expect(missing_docs)]
@@ -93,6 +94,7 @@ use uuid::Uuid;
 pub use app_menu::*;
 pub use keyboard::*;
 pub use keystroke::*;
+pub use offscreen::{OffscreenRenderer, OffscreenWindow, OffscreenWindowOptions};
 
 /// Whether the platform is presenting a window's frames.
 ///

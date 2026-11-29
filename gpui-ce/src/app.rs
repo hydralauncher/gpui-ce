@@ -1954,6 +1954,36 @@ impl App {
         })
     }
 
+    pub(crate) fn open_window_on<V: 'static + Render>(
+        &mut self,
+        platform_window: Box<dyn crate::PlatformWindow>,
+        setup: crate::window::WindowSetup,
+        build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+    ) -> anyhow::Result<WindowHandle<V>> {
+        self.update(|cx| {
+            let id = cx.windows.insert(None);
+            let handle = WindowHandle::new(id);
+            match Window::with_platform_window(handle.into(), platform_window, setup, cx) {
+                Ok(mut window) => {
+                    cx.window_update_stack.push(id);
+                    let root_view = build_root_view(&mut window, cx);
+                    cx.window_update_stack.pop();
+                    window.root.replace(root_view.into());
+                    window.defer(cx, |window: &mut Window, cx| window.appearance_changed(cx));
+                    let clear = window.draw(cx);
+                    clear.clear(cx);
+                    cx.window_handles.insert(id, window.handle);
+                    cx.windows.get_mut(id).unwrap().replace(Box::new(window));
+                    Ok(handle)
+                }
+                Err(e) => {
+                    cx.windows.remove(id);
+                    Err(e)
+                }
+            }
+        })
+    }
+
     /// Brings the app to the front.
     ///
     /// Pass `ignoring_other_apps: true` to activate the app even when another app is in front.

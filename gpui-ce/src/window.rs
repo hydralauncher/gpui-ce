@@ -2224,6 +2224,32 @@ fn default_bounds(display_id: Option<DisplayId>, cx: &mut App) -> WindowBounds {
     window_bounds_ctor(Bounds::new(final_origin, base_size))
 }
 
+pub(crate) struct WindowSetup {
+    pub(crate) window_bounds: WindowBounds,
+    pub(crate) background_appearance: WindowBackgroundAppearance,
+    pub(crate) window_decorations: Option<WindowDecorations>,
+    pub(crate) initial_window_title: Option<SharedString>,
+    pub(crate) inactive_frame_interval: Option<Duration>,
+    pub(crate) app_id: Option<String>,
+    pub(crate) is_resizable: bool,
+    pub(crate) is_minimizable: bool,
+}
+
+impl WindowSetup {
+    pub(crate) fn offscreen(bounds: Bounds<Pixels>) -> Self {
+        Self {
+            window_bounds: WindowBounds::Windowed(bounds),
+            background_appearance: WindowBackgroundAppearance::Transparent,
+            window_decorations: None,
+            initial_window_title: None,
+            inactive_frame_interval: None,
+            app_id: None,
+            is_resizable: false,
+            is_minimizable: false,
+        }
+    }
+}
+
 impl Window {
     pub(crate) fn new(
         handle: AnyWindowHandle,
@@ -2265,7 +2291,7 @@ impl Window {
             .and_then(|titlebar| titlebar.title.clone());
 
         let window_bounds = window_bounds.unwrap_or_else(|| default_bounds(display_id, cx));
-        let mut platform_window = cx.platform.open_window(
+        let platform_window = cx.platform.open_window(
             handle,
             WindowParams {
                 bounds: window_bounds.get_bounds(),
@@ -2289,6 +2315,40 @@ impl Window {
                 use_display_p3,
             },
         )?;
+
+        Self::with_platform_window(
+            handle,
+            platform_window,
+            WindowSetup {
+                window_bounds,
+                background_appearance,
+                window_decorations,
+                initial_window_title,
+                inactive_frame_interval,
+                app_id,
+                is_resizable,
+                is_minimizable,
+            },
+            cx,
+        )
+    }
+
+    pub(crate) fn with_platform_window(
+        handle: AnyWindowHandle,
+        mut platform_window: Box<dyn PlatformWindow>,
+        setup: WindowSetup,
+        cx: &mut App,
+    ) -> Result<Self> {
+        let WindowSetup {
+            window_bounds,
+            background_appearance,
+            window_decorations,
+            initial_window_title,
+            inactive_frame_interval,
+            app_id,
+            is_resizable,
+            is_minimizable,
+        } = setup;
 
         let tab_bar_visible = platform_window.tab_bar_visible();
         SystemWindowTabController::init_visible(cx, tab_bar_visible);
@@ -4699,6 +4759,22 @@ impl Window {
     /// the window presents it to the screen. The returned token must be passed to
     /// [`ArenaClearNeeded::clear`], which frees the element arena for the next frame.
     /// GPUI calls this for every frame that needs one, so most code doesn't call it directly.
+    pub(crate) fn draw_offscreen_frame(&mut self, force: bool, cx: &mut App) {
+        let pending = self.next_frame_callbacks.take();
+        for callback in pending {
+            callback(self, cx);
+        }
+        if !(self.invalidator.is_dirty() || force) {
+            return;
+        }
+        if force {
+            self.refresh();
+        }
+        let clear = self.draw(cx);
+        self.present();
+        clear.clear(cx);
+    }
+
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
         // Hydra patch: this window's authored lengths snap like Chromium's
