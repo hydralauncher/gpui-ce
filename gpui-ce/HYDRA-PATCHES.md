@@ -549,6 +549,64 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
   clamped sampler (the shared one wraps): a tap past an edge read the
   opposite edge, stale under the scissor, and a video's frame bled its
   opposite edge into a 1px border.
+- `src/damage.rs`, `src/directx_renderer.rs`, `src/directx_atlas.rs`
+  (2026-11-30): frames redraw only what changed. The scene draws into a
+  canvas texture that keeps the last frame. Each frame, every 64 px tile of
+  the window gets a hash of the primitives that can paint in it, in draw
+  order (draw-order numbers left out, so one inserted element doesn't change
+  everything after it). The tiles that differ from the last frame make the
+  damage, gathered into at most 4 rectangles (more than 80% of the window
+  draws it whole):
+  - the canvas is cleared there (`ClearView`), and the scene draws once per
+    rectangle under its scissor;
+  - an isolated group (filter, opacity, mask, transform) is hashed as one
+    unit over the box it composites into, and skipped whole when that box
+    is outside the rectangle. Its children draw unscissored into its target;
+  - a backdrop filter whose input (its box plus the blur's reach) touches the
+    damage adds that input, so what it reads is drawn again in order. One
+    that touches nothing redrawn is skipped. A group holding a backdrop
+    filter redraws the whole window when damaged;
+  - surfaces (video) are damaged every frame;
+  - a sprite drawing an atlas tile removed since the last frame is damaged
+    (a removed tile's id can come back for other pixels); clearing the atlas
+    (device loss) redraws everything;
+  - a scroll is shifted, not redrawn. When most primitives that moved, moved
+    by one whole-pixel distance inside one clip that stayed put (and more of
+    them moved than stayed), that clip's pixels move in the canvas
+    (`CopySubresourceRegion` through a scratch texture). Then only these are
+    drawn: the strip scrolled into view; anything that didn't just move
+    (fixed overlays, scrollbars, changed items) where it is and where its
+    old pixels moved; for a solid fill that stayed put (a panel), only its
+    corners and borders. A primitive matches its last frame's self by
+    everything but its vertical position and clip (transformed and rotated
+    ones never match); a clip that fades, or a backdrop filter over the
+    region, turns the shift off;
+  - the canvas is copied into the swap chain's buffer, and `Present1` passes
+    the rectangles (and the shifted region) as dirty rectangles, so DWM
+    composes only those. A frame with no damage isn't drawn or presented.
+
+  A hover used to redraw and recompose the whole window. Resizes, device
+  loss, a failed draw and a background change redraw everything.
+  `GPUI_DISABLE_DAMAGE=1` turns it off (every frame whole), to tell a
+  damage artifact from anything else. `GPUI_DAMAGE_STATS=1` prints, every
+  2 seconds, the frames drawn (whole, partial and why), skipped, the share
+  of the window redrawn and the draw + present time.
+- `src/directx_devices.rs`, `src/directx_renderer.rs`, `src/platform.rs`
+  (2026-11-30): WARP, Direct3D 11 on the CPU. A PC whose GPU has no
+  Direct3D 11 driver (an i3-2100's HD 2000 tops out at 10.1) gets
+  "Microsoft Basic Render Driver", and every frame was drawn on the CPU:
+  users saw 98% CPU and "Not Responding". On WARP (`is_software_adapter`):
+  - backdrop blurs aren't drawn; the element's own background still is;
+  - the vsync thread redraws windows at most 20 times a second, whatever the
+    display's refresh rate;
+  - `GPUI_FORCE_WARP=1` picks WARP even with a GPU, to reproduce it;
+  - when no listed adapter takes Direct3D 11, WARP is created by driver
+    type, with its own adapter's factory (GPUI failed to start instead if
+    WARP wasn't listed).
+
+  The app sees it in `GpuSpecs::is_software_emulated` (Hydra Neo also
+  reduces motion, ends its CSS transitions at once, stops autoplaying video
+  and rounds scroll offsets to whole device pixels there, so scrolls shift).
 
 ## gpui_ce_wgpu 0.3.0 (`../gpui-ce-wgpu`)
 

@@ -5,16 +5,17 @@ use windows::Win32::{
     Foundation::HMODULE,
     Graphics::{
         Direct3D::{
-            D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0,
-            D3D_FEATURE_LEVEL_11_1,
+            D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
+            D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
         },
         Direct3D11::{
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG, D3D11_SDK_VERSION,
             D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
         },
         Dxgi::{
-            CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
-            DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIFactory6,
+            CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_DEBUG,
+            DXGI_CREATE_FACTORY_FLAGS, DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIDevice,
+            IDXGIFactory6,
         },
     },
 };
@@ -47,8 +48,18 @@ impl DirectXDevices {
         let debug_layer_available = check_debug_layer_available();
         let dxgi_factory =
             get_dxgi_factory(debug_layer_available).context("Creating DXGI factory")?;
-        let (adapter, device, device_context, feature_level) =
+        let (adapter, device, device_context, feature_level, dxgi_factory) =
             get_adapter(&dxgi_factory, debug_layer_available).context("Getting DXGI adapter")?;
+        if is_software_adapter(&adapter) {
+            log::warn!(
+                "Rendering on WARP (software): no Direct3D 11 GPU{}",
+                if force_warp() {
+                    " (GPUI_FORCE_WARP)"
+                } else {
+                    ""
+                }
+            );
+        }
         match feature_level {
             D3D_FEATURE_LEVEL_11_1 => {
                 log::info!("Created device with Direct3D 11.1 feature level.")
@@ -98,6 +109,20 @@ fn get_dxgi_factory(debug_layer_available: bool) -> Result<IDXGIFactory6> {
     unsafe { Ok(CreateDXGIFactory2(factory_flag)?) }
 }
 
+/// Hydra patch: whether `adapter` is WARP ("Microsoft Basic Render Driver"), Direct3D 11 on the
+/// CPU. It is what's left on a PC whose GPU has no Direct3D 11 driver (an i3-2100's HD 2000 tops
+/// out at 10.1); the renderer draws less there (no backdrop blurs, 30 frames a second).
+pub(crate) fn is_software_adapter(adapter: &IDXGIAdapter1) -> bool {
+    unsafe { adapter.GetDesc1() }
+        .is_ok_and(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+}
+
+/// Hydra patch: `GPUI_FORCE_WARP=1` renders on WARP even with a GPU, to reproduce a PC without
+/// a Direct3D 11 GPU.
+fn force_warp() -> bool {
+    std::env::var_os("GPUI_FORCE_WARP").is_some_and(|value| !value.is_empty() && value != "0")
+}
+
 #[inline]
 fn get_adapter(
     dxgi_factory: &IDXGIFactory6,
@@ -107,13 +132,18 @@ fn get_adapter(
     ID3D11Device,
     ID3D11DeviceContext,
     D3D_FEATURE_LEVEL,
+    IDXGIFactory6,
 )> {
+    let force_warp = force_warp();
     for adapter_index in 0.. {
         let adapter: IDXGIAdapter1 = match unsafe { dxgi_factory.EnumAdapters(adapter_index) } {
             Ok(adapter) => adapter.cast()?,
             Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
             Err(error) => return Err(error.into()),
         };
+        if force_warp && !is_software_adapter(&adapter) {
+            continue;
+        }
         if let Ok(desc) = unsafe { adapter.GetDesc1() } {
             let gpu_name = String::from_utf16_lossy(&desc.Description)
                 .trim_matches(char::from(0))
@@ -133,11 +163,58 @@ fn get_adapter(
         .log_err()
         {
             let context = context.context("D3D11CreateDevice returned no device context")?;
-            return Ok((adapter, device, context, feature_level));
+            return Ok((
+                adapter,
+                device,
+                context,
+                feature_level,
+                dxgi_factory.clone(),
+            ));
         }
     }
 
-    anyhow::bail!("No compatible Direct3D 11 adapter found")
+    // Hydra patch: no listed adapter took Direct3D 11 (or WARP isn't listed): ask for WARP by
+    // driver type. Its swap chains come from the factory that owns its adapter.
+    warp_device(debug_layer_available).context("No compatible Direct3D 11 adapter found")
+}
+
+/// Hydra patch: a WARP device created by driver type, with its adapter and that adapter's
+/// factory.
+fn warp_device(
+    debug_layer_available: bool,
+) -> Result<(
+    IDXGIAdapter1,
+    ID3D11Device,
+    ID3D11DeviceContext,
+    D3D_FEATURE_LEVEL,
+    IDXGIFactory6,
+)> {
+    let mut device: Option<ID3D11Device> = None;
+    let mut context: Option<ID3D11DeviceContext> = None;
+    let mut feature_level = D3D_FEATURE_LEVEL::default();
+    let flags = if debug_layer_available {
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_DEBUG
+    } else {
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT
+    };
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_WARP,
+            HMODULE::default(),
+            flags,
+            Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            Some(&mut feature_level),
+            Some(&mut context),
+        )?;
+    }
+    let device = device.context("D3D11CreateDevice (WARP) returned no device")?;
+    let context = context.context("D3D11CreateDevice (WARP) returned no device context")?;
+    let adapter: IDXGIAdapter1 = unsafe { device.cast::<IDXGIDevice>()?.GetAdapter()? }.cast()?;
+    let factory: IDXGIFactory6 = unsafe { adapter.GetParent()? };
+    Ok((adapter, device, context, feature_level, factory))
 }
 
 #[inline]

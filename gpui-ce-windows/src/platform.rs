@@ -451,6 +451,11 @@ impl WindowsPlatform {
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
+                // Hydra patch: on WARP (Direct3D on the CPU) windows draw at most 20 times a
+                // second, whatever the display's refresh rate: each frame costs CPU time the
+                // app needs.
+                let mut software = is_software_adapter(&directx_device.adapter);
+                let mut last_redraw: Option<std::time::Instant> = None;
                 loop {
                     let signal_source = vsync_provider.wait_for_vsync();
                     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
@@ -469,6 +474,16 @@ impl WindowsPlatform {
                         ) {
                             panic!("Device lost: {err}");
                         }
+                        software = is_software_adapter(&directx_device.adapter);
+                    }
+                    if software {
+                        let now = std::time::Instant::now();
+                        if last_redraw
+                            .is_some_and(|last| now.duration_since(last) < SOFTWARE_FRAME_INTERVAL)
+                        {
+                            continue;
+                        }
+                        last_redraw = Some(now);
                     }
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
@@ -495,6 +510,10 @@ impl WindowsPlatform {
             .unwrap();
     }
 }
+
+/// Hydra patch: the shortest time between redraws on WARP: 20 a second (a little under 50 ms,
+/// so a 60 Hz display's third vsync still counts).
+const SOFTWARE_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(48);
 
 fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
     // `Start-Process` accepts a single native command line, so quote each argument according to

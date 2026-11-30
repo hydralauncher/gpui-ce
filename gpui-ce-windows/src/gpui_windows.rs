@@ -6,6 +6,7 @@ mod dialog;
 mod direct_manipulation;
 mod direct_write;
 mod directx_atlas;
+mod damage;
 mod directx_devices;
 mod directx_renderer;
 mod dispatcher;

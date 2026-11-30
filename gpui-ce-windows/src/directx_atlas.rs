@@ -19,6 +19,9 @@ pub(crate) struct DirectXAtlas(Mutex<DirectXAtlasState>);
 struct DirectXAtlasState {
     atlas: AtlasState<DirectXAtlasTextures>,
     glyph_cache: GlyphAtlasCache,
+    /// Hydra patch: times the atlas was cleared (device loss): the renderer's damage tracking
+    /// redraws everything when this moves.
+    removals: u64,
 }
 
 struct DirectXAtlasTextures {
@@ -27,6 +30,9 @@ struct DirectXAtlasTextures {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    /// Hydra patch: tiles removed since the renderer last asked
+    /// ([`DirectXAtlas::take_removed_tiles`]).
+    removed_tiles: Vec<AtlasTile>,
 }
 
 struct DirectXAtlasTexture {
@@ -47,9 +53,22 @@ impl DirectXAtlas {
                 monochrome_textures: Default::default(),
                 polychrome_textures: Default::default(),
                 subpixel_textures: Default::default(),
+                removed_tiles: Vec::new(),
             }),
             glyph_cache: GlyphAtlasCache::default(),
+            removals: 0,
         }))
+    }
+
+    /// Hydra patch: how many times the atlas was cleared so far.
+    pub(crate) fn removals(&self) -> u64 {
+        self.0.lock().removals
+    }
+
+    /// Hydra patch: the tiles removed since the last call. A removed tile's id and texels can
+    /// come back for other pixels, so damage tracking redraws whatever draws those ids next.
+    pub(crate) fn take_removed_tiles(&self) -> Vec<AtlasTile> {
+        std::mem::take(&mut self.0.lock().atlas.backend.removed_tiles)
     }
 
     /// Returns the view backing `id`, or `None` once every tile in it has been
@@ -71,6 +90,7 @@ impl DirectXAtlas {
         device_context: &ID3D11DeviceContext,
     ) {
         let mut lock = self.0.lock();
+        lock.removals += 1;
         lock.glyph_cache.clear();
         lock.atlas.clear(|textures| {
             textures.device = device.clone();
@@ -150,6 +170,7 @@ impl AtlasBackend for DirectXAtlasTextures {
     }
 
     fn remove(&mut self, tile: AtlasTile) {
+        self.removed_tiles.push(tile);
         let id = tile.texture_id;
 
         let textures = match id.kind {
