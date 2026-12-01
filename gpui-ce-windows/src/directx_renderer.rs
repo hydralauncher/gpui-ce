@@ -123,6 +123,10 @@ pub(crate) struct DirectXRenderer {
     stats: Option<DamageStats>,
     /// Hydra patch: `GPUI_WARP_PROFILE=1` times each step of a frame on the device.
     warp_profile: Option<WarpProfile>,
+    /// Hydra patch: `GPUI_STARTUP_STATS=1` times the first frames.
+    startup: Option<StartupStats>,
+    /// Hydra patch: whether a frame was ever presented (a new window waits cloaked for it).
+    ever_presented: bool,
     /// Hydra patch: whether the last frame drew composited overlays over the presented frame
     /// (`damage::composited_overlays`), and what they drew.
     overlay_composite: bool,
@@ -131,6 +135,80 @@ pub(crate) struct DirectXRenderer {
     overlay_hash: u64,
     /// Hydra patch: where the last frame drew them (cleared to the canvas again first).
     overlay_rects: SmallVec<[RECT; 8]>,
+}
+
+/// Hydra patch (measuring only): `GPUI_STARTUP_STATS=1` prints when the renderer was made and
+/// when each of the first three frames entered the renderer, was submitted and was finished by
+/// the device (it waits for that), in milliseconds since the process started.
+struct StartupStats {
+    query: ID3D11Query,
+    frames: u32,
+}
+
+impl StartupStats {
+    fn new(device: &ID3D11Device) -> Option<Self> {
+        if std::env::var_os("GPUI_STARTUP_STATS").is_none_or(|v| v == "0") {
+            return None;
+        }
+        let desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
+        let mut query = None;
+        unsafe { device.CreateQuery(&desc, Some(&mut query)) }.ok()?;
+        Some(Self {
+            query: query?,
+            frames: 0,
+        })
+    }
+
+    /// Waits until the device has done everything submitted.
+    fn wait(&self, ctx: &ID3D11DeviceContext) {
+        unsafe {
+            ctx.End(&self.query);
+            loop {
+                let mut done: i32 = 0;
+                let _ = ctx.GetData(
+                    &self.query,
+                    Some(&mut done as *mut i32 as *mut core::ffi::c_void),
+                    std::mem::size_of::<i32>() as u32,
+                    0,
+                );
+                if done != 0 {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+/// Hydra patch (measuring only): milliseconds since this process was created.
+pub(crate) fn ms_since_process_start() -> f64 {
+    use windows::Win32::{
+        Foundation::FILETIME,
+        System::{
+            SystemInformation::GetSystemTimePreciseAsFileTime,
+            Threading::{GetCurrentProcess, GetProcessTimes},
+        },
+    };
+    let ticks = |time: FILETIME| ((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64;
+    let (mut created, mut exited, mut kernel, mut user) = Default::default();
+    if unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .is_err()
+    {
+        return 0.0;
+    }
+    let now = unsafe { GetSystemTimePreciseAsFileTime() };
+    ticks(now).saturating_sub(ticks(created)) as f64 / 10_000.0
 }
 
 /// Hydra patch (measuring only): `GPUI_WARP_PROFILE=1` waits for the device after each step of
@@ -637,6 +715,7 @@ impl DirectXRenderer {
             log::info!("Direct Composition is disabled.");
         }
 
+        let begun = std::time::Instant::now();
         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
             .context("Creating DirectX devices")?;
         let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
@@ -645,8 +724,10 @@ impl DirectXRenderer {
             .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
+        let before_pipelines = begun.elapsed();
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectX render pipelines")?;
+        let pipelines_took = begun.elapsed() - before_pipelines;
 
         let direct_composition = if disable_direct_composition {
             None
@@ -662,6 +743,16 @@ impl DirectXRenderer {
         let software = is_software_adapter(&devices.adapter);
         let damage_enabled = damage_enabled(&devices);
         let warp_profile = WarpProfile::new(&devices.device);
+        let startup = StartupStats::new(&devices.device);
+        if startup.is_some() {
+            eprintln!(
+                "startup: renderer ready at {:.0} ms ({:.0} ms: swap chain and buffers {:.0}, pipelines {:.0})",
+                ms_since_process_start(),
+                begun.elapsed().as_secs_f64() * 1000.0,
+                before_pipelines.as_secs_f64() * 1000.0,
+                pipelines_took.as_secs_f64() * 1000.0,
+            );
+        }
         Ok(DirectXRenderer {
             hwnd,
             atlas,
@@ -688,6 +779,8 @@ impl DirectXRenderer {
                 .is_some_and(|value| !value.is_empty() && value != "0")
                 .then(DamageStats::new),
             warp_profile,
+            startup,
+            ever_presented: false,
             overlay_composite: false,
             overlay_marked: false,
             overlay_hash: 0,
@@ -697,6 +790,11 @@ impl DirectXRenderer {
 
     pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.atlas.clone()
+    }
+
+    /// Hydra patch: whether this window has presented a frame yet.
+    pub(crate) fn has_presented(&self) -> bool {
+        self.ever_presented
     }
 
     /// Hydra patch: the window rectangle the following draws redraw (`None`: anywhere, such as
@@ -1109,6 +1207,11 @@ impl DirectXRenderer {
             Damage::Full => None,
         };
         let started = std::time::Instant::now();
+        let startup_at = self
+            .startup
+            .as_ref()
+            .filter(|startup| startup.frames < 3)
+            .map(|_| ms_since_process_start());
         self.profile_mark("damage");
         let mut dirty = frame.as_ref().map(Frame::dirty);
         // the overlays are drawn over the presented frame every time, after the canvas is
@@ -1135,9 +1238,25 @@ impl DirectXRenderer {
         if let Some(profile) = &mut self.warp_profile {
             profile.end_frame();
         }
+        if let (Some(at), Some(startup), Some(devices)) =
+            (startup_at, &mut self.startup, &self.devices)
+        {
+            startup.frames += 1;
+            let submitted = ms_since_process_start();
+            startup.wait(&devices.device_context);
+            eprintln!(
+                "startup: frame {} ({}x{}, {}) entered at {at:.0} ms, submitted at {submitted:.0} ms, finished on the device at {:.0} ms",
+                startup.frames,
+                self.width,
+                self.height,
+                if frame.is_some() { "partial" } else { "full" },
+                ms_since_process_start(),
+            );
+        }
         if result.is_ok() {
             self.presented.push_front(dirty.clone());
             self.presented.truncate(BUFFER_COUNT - 1);
+            self.ever_presented = true;
         }
         if result.is_err() {
             self.damage.invalidate();

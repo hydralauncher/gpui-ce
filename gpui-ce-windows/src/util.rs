@@ -145,6 +145,29 @@ pub(crate) fn configure_dwm_dark_mode(hwnd: HWND, appearance: WindowAppearance) 
     }
 }
 
+/// Hydra patch: hides (`true`) or shows a window that Windows still treats as visible: a cloaked
+/// window gets `WM_PAINT` and is composed, but the desktop doesn't show it
+/// (`DWMWA_CLOAK`). A new window stays cloaked until its first frame is presented, so it
+/// doesn't appear empty while that frame is drawn (seconds on a software renderer).
+pub(crate) fn set_window_cloaked(hwnd: HWND, cloaked: bool) {
+    let value: BOOL = cloaked.into();
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            &value as *const _ as _,
+            std::mem::size_of::<BOOL>() as u32,
+        )
+        .log_err();
+    }
+}
+
+/// Hydra patch: whether a new window waits for its first frame cloaked
+/// ([`set_window_cloaked`]); `GPUI_FIRST_PAINT_CLOAK=0` shows it at once.
+pub(crate) fn first_paint_cloak() -> bool {
+    std::env::var_os("GPUI_FIRST_PAINT_CLOAK").is_none_or(|v| v != "0")
+}
+
 #[inline]
 pub(crate) fn logical_point(x: f32, y: f32, scale_factor: f32) -> Point<Pixels> {
     Point {

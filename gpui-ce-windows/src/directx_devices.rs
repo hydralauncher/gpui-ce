@@ -69,6 +69,12 @@ impl DirectXDevices {
             }
             _ => unreachable!(),
         }
+        if std::env::var_os("GPUI_STARTUP_STATS").is_some_and(|v| v != "0") {
+            eprintln!(
+                "startup: Direct3D device ready at {:.0} ms",
+                crate::directx_renderer::ms_since_process_start()
+            );
+        }
 
         Ok(Self {
             adapter,

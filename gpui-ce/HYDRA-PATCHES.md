@@ -747,7 +747,11 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
   thread: about a quarter less CPU in the VM, slower large redraws);
   `GPUI_DAMAGE_STATS=1` also reports the quad pixels rasterized per redrawn
   pixel and the quad instances per frame, `=4` the quads covering a tenth of
-  each redrawn rectangle or more.
+  each redrawn rectangle or more; `GPUI_STARTUP_STATS=1` prints, in
+  milliseconds since the process started, when the Direct3D device and each
+  window's renderer were ready (with the pipelines' share), when each window
+  was created or shown and uncloaked, and when the first three frames
+  entered the renderer, were submitted and were finished by the device.
 
   The app sees it in `GpuSpecs::is_software_emulated` (Hydra Neo also
   reduces motion, ends its CSS transitions at once, stops autoplaying video
@@ -1037,6 +1041,18 @@ it. With the option set, the given bounds are kept and the window, created
 without `WS_VISIBLE`, is shown once with `SetWindowPos` (`SWP_SHOWWINDOW`,
 plus `SWP_NOACTIVATE` when it doesn't take the focus) already at them.
 Default off; every other window keeps GPUI's check.
+
+## Windows appear with their first frame (Windows)
+
+`../gpui-ce-windows/src/window.rs` (`WindowsWindow::new`),
+`../gpui-ce-windows/src/events.rs` (`draw_window`) and
+`../gpui-ce-windows/src/util.rs` (`set_window_cloaked`): a window opened
+shown is cloaked first (`DWMWA_CLOAK`). Windows treats it as visible, so it
+gets `WM_PAINT` and draws, but the desktop doesn't show it. It is uncloaked
+once its renderer has presented a frame (`DirectXRenderer::has_presented`),
+or after 3 seconds whatever happened. It appeared empty before, until the
+first frame was drawn: about 0.1 s on a GPU, about a second on WARP in a
+slow VM. `GPUI_FIRST_PAINT_CLOAK=0` shows windows at once again.
 
 ## gpui_ce_parley 0.3.0 (`../gpui-ce-parley`)
 
