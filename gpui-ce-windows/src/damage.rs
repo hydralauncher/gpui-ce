@@ -39,9 +39,29 @@ const TILE: i32 = 64;
 const EDGE_SLACK: f32 = 2.0;
 /// Window pixels a blur pass may read past its kernel's reach (the scissored passes read ahead
 /// of each other and round half-resolution coordinates; see `dx_blur_and_composite`).
-const BLUR_READ_SLACK: f32 = 16.0;
+const BLUR_READ_SLACK: f32 = 12.0;
 /// The most rectangles a frame redraws (each one runs the scene's draw calls again).
-pub(crate) const MAX_RECTS: usize = 4;
+pub(crate) const MAX_RECTS: usize = 10;
+/// Pixels a merge of two rectangles may add before a separate pass is cheaper.
+const PASS_COST: f64 = 4096.0;
+/// Hydra patch: the same on a software renderer (WARP), where each draw call has a large fixed
+/// cost: a scroll frame's thin edge strips, scrollbar and new strip as separate passes took
+/// 60-120 ms there (measured on a Core i3-2100-class VM) for 3-5% of the window.
+/// `GPUI_SOFTWARE_RECTS` / `GPUI_SOFTWARE_PASS_COST` override them (tuning).
+fn software_clustering() -> (usize, f64) {
+    static VALUES: std::sync::OnceLock<(usize, f64)> = std::sync::OnceLock::new();
+    *VALUES.get_or_init(|| {
+        let rects = std::env::var("GPUI_SOFTWARE_RECTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(MAX_RECTS);
+        let cost = std::env::var("GPUI_SOFTWARE_PASS_COST")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(PASS_COST);
+        (rects, cost)
+    })
+}
 /// Redrawing more than this share of the window draws it whole (one pass).
 const FULL_SHARE: f64 = 0.8;
 /// Primitives that must have moved by the same distance before a region counts as scrolled.
@@ -95,8 +115,8 @@ impl Frame {
 /// A window-space rectangle in device pixels (`x1`/`y1` exclusive).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Area {
-    x0: f32,
-    y0: f32,
+    pub(crate) x0: f32,
+    pub(crate) y0: f32,
     x1: f32,
     y1: f32,
 }
@@ -106,7 +126,7 @@ impl Area {
         Self { x0, y0, x1, y1 }
     }
 
-    fn from_bounds(bounds: Bounds<ScaledPixels>) -> Self {
+    pub(crate) fn from_bounds(bounds: Bounds<ScaledPixels>) -> Self {
         Self {
             x0: bounds.origin.x.0,
             y0: bounds.origin.y.0,
@@ -181,7 +201,23 @@ impl Area {
         }
     }
 
-    fn contains(&self, other: &Self) -> bool {
+    pub(crate) fn size_f64(&self) -> f64 {
+        self.size()
+    }
+
+    pub(crate) fn width(&self) -> f32 {
+        (self.x1 - self.x0).max(0.0)
+    }
+
+    pub(crate) fn height(&self) -> f32 {
+        (self.y1 - self.y0).max(0.0)
+    }
+
+    pub(crate) fn intersect_with(&self, other: &Self) -> Self {
+        self.intersect(*other)
+    }
+
+    pub(crate) fn contains(&self, other: &Self) -> bool {
         other.is_empty()
             || (self.x0 <= other.x0
                 && self.y0 <= other.y0
@@ -227,7 +263,7 @@ impl Area {
     }
 
     /// Whole pixels covering this box, inside a `width` x `height` window.
-    fn to_rect(self, width: u32, height: u32) -> Option<RECT> {
+    pub(crate) fn to_rect(self, width: u32, height: u32) -> Option<RECT> {
         let clamp = |v: f32, max: u32| (v.max(0.0) as i64).min(max as i64) as i32;
         let left = clamp(self.x0.floor(), width);
         let top = clamp(self.y0.floor(), height);
@@ -390,10 +426,12 @@ fn blur_read_reach(radius: f32) -> f32 {
     if radius <= 0.0 {
         return 0.0;
     }
-    // the kernel's reach (3 sigma), three times: the downsample, horizontal and vertical passes
-    // each read that far past the previous one's output
-    let reach = GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * radius;
-    3.0 * reach + BLUR_READ_SLACK
+    // Hydra patch: the kernel's reach once per axis (the horizontal pass reads that far
+    // sideways, the vertical one that far up and down: together a box that far around), plus
+    // the texels the downsample, the bilinear samples and the composite add. It was the reach
+    // three times over in both axes, so a column of frosted badges a row apart read each
+    // other's pixels and every one was blurred again whenever one was.
+    GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * radius + BLUR_READ_SLACK
 }
 
 fn max_blur(filters: &[ScaledFilter]) -> f32 {
@@ -414,6 +452,13 @@ pub(crate) fn group_output(boundary: &FilterBoundary) -> Area {
         .dilate(bleed)
         .intersect(Area::from_bounds(boundary.content_mask.bounds).dilate(bleed))
         .dilate(EDGE_SLACK)
+}
+
+/// The window box a path paints in.
+pub(crate) fn path_area(path: &gpui::Path<ScaledPixels>) -> Area {
+    Area::from_bounds(path.bounds)
+        .dilate(EDGE_SLACK)
+        .intersect(Area::from_bounds(path.content_mask.bounds))
 }
 
 /// The window box a backdrop filter composites into.
@@ -458,6 +503,774 @@ fn sprite_area(
         .transformed(element_transform)
 }
 
+/// Hydra patch: side of the tiles [`occlusion_pieces`] looks for occluders in, in device pixels
+/// (`GPUI_OCCLUSION_TILE` overrides it, tuning).
+fn occlusion_tile() -> i32 {
+    static TILE_SIDE: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *TILE_SIDE.get_or_init(|| {
+        std::env::var("GPUI_OCCLUSION_TILE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|v: &i32| *v >= 32)
+            .unwrap_or(192)
+    })
+}
+
+/// The window box a quad paints in (the box the damage tracker hashes it under).
+pub(crate) fn quad_area(quad: &gpui::Quad) -> Area {
+    element_area(
+        Area::from_bounds(quad.bounds).dilate(EDGE_SLACK),
+        &quad.content_mask,
+        &quad.element_transform,
+    )
+}
+
+/// The window box a shadow paints in (its blur's reach around its box).
+pub(crate) fn shadow_area(shadow: &gpui::Shadow) -> Area {
+    element_area(
+        Area::from_bounds(shadow.bounds)
+            .dilate(GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * shadow.blur_radius.0 + EDGE_SLACK),
+        &shadow.content_mask,
+        &shadow.element_transform,
+    )
+}
+
+/// The window box an underline paints in.
+pub(crate) fn underline_area(underline: &gpui::Underline) -> Area {
+    element_area(
+        Area::from_bounds(underline.bounds).dilate(underline.thickness.0 + EDGE_SLACK),
+        &underline.content_mask,
+        &underline.element_transform,
+    )
+}
+
+/// The window box a monochrome sprite (an icon) paints in.
+pub(crate) fn monochrome_area(sprite: &gpui::MonochromeSprite) -> Area {
+    sprite_area(
+        sprite.bounds,
+        &sprite.content_mask,
+        &sprite.transformation,
+        &sprite.element_transform,
+    )
+}
+
+/// The window box a glyph paints in.
+pub(crate) fn subpixel_area(sprite: &gpui::SubpixelSprite) -> Area {
+    sprite_area(
+        sprite.bounds,
+        &sprite.content_mask,
+        &sprite.transformation,
+        &sprite.element_transform,
+    )
+}
+
+/// The window box an image paints in.
+pub(crate) fn polychrome_area(sprite: &gpui::PolychromeSprite) -> Area {
+    element_area(
+        Area::from_bounds(sprite.bounds).dilate(EDGE_SLACK),
+        &sprite.content_mask,
+        &sprite.element_transform,
+    )
+}
+
+/// Hydra patch: the opaque solid quads drawn straight onto the canvas (not inside an isolated
+/// group) whose uniform fill reaches into `target`, as (draw order, uniform fill), the last
+/// drawn first. Where one covers a place, everything drawn before it is hidden there.
+fn occluders(scene: &Scene, target: &Area) -> Vec<(gpui::DrawOrder, Area)> {
+    let mut depth = 0usize;
+    let mut occluders = Vec::new();
+    for command in scene.render_commands() {
+        match command {
+            RenderCommand::BeginFilter {
+                target: FilterRenderTarget::Isolated(_),
+                ..
+            } => depth += 1,
+            RenderCommand::EndFilter {
+                target: FilterRenderTarget::Isolated(_),
+                ..
+            } => depth = depth.saturating_sub(1),
+            RenderCommand::Batch(PrimitiveBatch::Quads { range, .. }) if depth == 0 => {
+                for quad in &scene.quads[range.clone()] {
+                    if !quad.background.is_opaque() {
+                        continue;
+                    }
+                    if let Some(inside) = opaque_inside(quad)
+                        && inside.intersects(target)
+                    {
+                        occluders.push((quad.order, inside));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    occluders.sort_by(|a, b| b.0.cmp(&a.0));
+    occluders
+}
+
+/// The draw order of the last of `occluders` that covers all of `place`, or 0.
+fn hidden_below(occluders: &[(gpui::DrawOrder, Area)], place: &Area) -> gpui::DrawOrder {
+    occluders
+        .iter()
+        .find(|(_, inside)| inside.contains(place))
+        .map_or(0, |(order, _)| *order)
+}
+
+/// Hydra patch: the draw order below which everything in `target` is hidden by an opaque box
+/// drawn later (see [`occluders`]), or 0. A redraw of `target` can leave that out: a software
+/// renderer shades every layer of every pixel, and stacked page, panel and card backgrounds
+/// multiply that.
+pub(crate) fn occluding_order(scene: &Scene, target: &Area) -> gpui::DrawOrder {
+    hidden_below(&occluders(scene, target), target)
+}
+
+/// Hydra patch: `target` cut into pieces that each have their own hidden draw order (see
+/// [`occluding_order`]): a scrolled-in strip spans several cards, and no single box covers it,
+/// but each card hides the page and panel backgrounds under its own part. Tiles of
+/// [`OCCLUSION_TILE`] pixels; along a row, neighbors with the same order merge, and so do rows
+/// cut the same way. The whole `target` with its own order when that isn't worth it: small,
+/// nothing to gain, too many pieces, or it holds what a piece costs more than once (a vector
+/// path batch resolves a window-sized MSAA target; isolated groups and backdrop filters
+/// composite whole).
+pub(crate) fn occlusion_pieces(
+    scene: &Scene,
+    target: RECT,
+) -> SmallVec<[(RECT, gpui::DrawOrder); 16]> {
+    const MAX_PIECES: usize = 8;
+    let tile = occlusion_tile();
+    let area = Area::from_rect(target);
+    let occluders = occluders(scene, &area);
+    let whole = hidden_below(&occluders, &area);
+    let single = || SmallVec::from_slice(&[(target, whole)]);
+    let width = target.right - target.left;
+    let height = target.bottom - target.top;
+    // each piece is a pass over the scene's draw calls: only a large rectangle gains
+    if occluders.is_empty()
+        || (width as f64) * (height as f64) < 3.0 * (tile * tile) as f64
+        || scene
+            .paths
+            .iter()
+            .any(|path| path_area(path).intersects(&area))
+        || scene
+            .filter_boundaries
+            .iter()
+            .any(|boundary| group_output(boundary).intersects(&area))
+        || scene
+            .backdrop_filters
+            .iter()
+            .any(|filter| backdrop_output(filter).intersects(&area))
+    {
+        return single();
+    }
+    // rows of (left, right, order) runs
+    let mut rows: Vec<(i32, i32, SmallVec<[(i32, i32, gpui::DrawOrder); 16]>)> = Vec::new();
+    let mut top = target.top;
+    while top < target.bottom {
+        let bottom = (top + tile).min(target.bottom);
+        let mut runs: SmallVec<[(i32, i32, gpui::DrawOrder); 16]> = SmallVec::new();
+        let mut left = target.left;
+        while left < target.right {
+            let right = (left + tile).min(target.right);
+            let tile = Area::from_rect(RECT {
+                left,
+                top,
+                right,
+                bottom,
+            });
+            let order = hidden_below(&occluders, &tile);
+            match runs.last_mut() {
+                Some(last) if last.2 == order => last.1 = right,
+                _ => runs.push((left, right, order)),
+            }
+            left = right;
+        }
+        match rows.last_mut() {
+            Some(last) if last.2 == runs => last.1 = bottom,
+            _ => rows.push((top, bottom, runs)),
+        }
+        top = bottom;
+    }
+    let pieces: SmallVec<[(RECT, gpui::DrawOrder); 16]> = rows
+        .iter()
+        .flat_map(|(top, bottom, runs)| {
+            runs.iter().map(move |(left, right, order)| {
+                (
+                    RECT {
+                        left: *left,
+                        top: *top,
+                        right: *right,
+                        bottom: *bottom,
+                    },
+                    *order,
+                )
+            })
+        })
+        .collect();
+    if pieces.len() > MAX_PIECES || pieces.iter().all(|(_, order)| *order == whole) {
+        return single();
+    }
+    pieces
+}
+
+/// Hydra patch: the parts of a batch's `range` to draw (`keep` of an index), as instance ranges.
+/// Runs closer than a few instances merge: a draw call costs more than a handful of instances
+/// outside the scissor. WARP (Direct3D on the CPU) shades every submitted instance's vertices
+/// and sets up its triangles before clipping them, so redrawing a small rectangle with the
+/// whole scene costs as much as redrawing the window.
+pub(crate) fn visible_runs(
+    range: &std::ops::Range<usize>,
+    keep: impl Fn(usize) -> bool,
+) -> SmallVec<[std::ops::Range<usize>; 8]> {
+    const GAP: usize = 8;
+    let mut runs: SmallVec<[std::ops::Range<usize>; 8]> = SmallVec::new();
+    for index in range.clone() {
+        if !keep(index) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(last) if index <= last.end + GAP => last.end = index + 1,
+            _ => runs.push(index..index + 1),
+        }
+    }
+    runs
+}
+
+/// Hydra patch: [`visible_runs`] that never merges across a left-out instance inside the redrawn
+/// rectangle (`inside`): with quads rasterized only where they can show, one outside costs next
+/// to nothing, but one hidden inside would be drawn whole.
+pub(crate) fn visible_runs_inside(
+    range: &std::ops::Range<usize>,
+    keep: impl Fn(usize) -> bool,
+    inside: impl Fn(usize) -> bool,
+) -> SmallVec<[std::ops::Range<usize>; 8]> {
+    const GAP: usize = 8;
+    let mut runs: SmallVec<[std::ops::Range<usize>; 8]> = SmallVec::new();
+    let mut blocked = false;
+    for index in range.clone() {
+        if !keep(index) {
+            blocked |= inside(index);
+            continue;
+        }
+        match runs.last_mut() {
+            Some(last) if !blocked && index <= last.end + GAP => last.end = index + 1,
+            _ => runs.push(index..index + 1),
+        }
+        blocked = false;
+    }
+    runs
+}
+
+/// Hydra patch: what a redraw pass does with a quad that opaque boxes drawn after it partly hide.
+pub(crate) enum QuadCut {
+    /// Hidden wherever the pass redraws: leave it out.
+    Hidden,
+    /// Draw it only in these window rectangles: `edges` as it is (its content mask narrowed to
+    /// each), `interior` where it is its plain fill (a copy without corners or borders, which the
+    /// single-color shader draws).
+    Visible {
+        edges: SmallVec<[Area; 8]>,
+        interior: SmallVec<[Area; 8]>,
+    },
+}
+
+/// Hydra patch: the quads of `scene` (by index) that opaque boxes drawn after them hide in part of
+/// `target`, with what still shows. A software renderer (WARP) shades every layer of every pixel,
+/// and a page's background under its cards and panels was most of a scrolled strip's layers.
+/// Only upright, unfaded quads covering a fair area, outside isolated groups (the caller asks for
+/// them only there), and only when at least a fifth of them is hidden.
+pub(crate) fn quad_cuts(
+    scene: &Scene,
+    target: &Area,
+    hidden_below: gpui::DrawOrder,
+    opaque_picture: impl Fn(&gpui::AtlasTile) -> bool,
+) -> Vec<(usize, QuadCut)> {
+    const MIN_AREA: f64 = 4096.0;
+    const MAX_PIECES: usize = 12;
+    let mut occluders = occluders(scene, target);
+    occluders.extend(picture_occluders(scene, target, opaque_picture));
+    occluders.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut cuts = Vec::new();
+    for (index, quad) in scene.quads.iter().enumerate() {
+        if quad.order < hidden_below
+            || quad.element_transform != TransformationMatrix::unit()
+            || fades(&quad.content_mask)
+        {
+            continue;
+        }
+        let area = Area::from_bounds(quad.bounds)
+            .intersect(Area::from_bounds(quad.content_mask.bounds))
+            .intersect(*target);
+        let size = area.size();
+        if size < MIN_AREA {
+            continue;
+        }
+        let mut holes: SmallVec<[Area; 16]> = occluders
+            .iter()
+            .take_while(|(order, _)| *order > quad.order)
+            .map(|(_, inside)| inside.intersect(area))
+            .filter(|hole| !hole.is_empty())
+            .collect();
+        // a border around a transparent fill (a divider line on one side of a box) paints
+        // nothing inside its borders and rounded corners
+        if quad.background.is_transparent() {
+            let r = &quad.corner_radii;
+            let w = &quad.border_widths;
+            let reach = 1.0 + quad.corner_smoothing;
+            let top = (r.top_left.0.max(r.top_right.0) * reach).max(w.top.0) + 1.0;
+            let bottom = (r.bottom_left.0.max(r.bottom_right.0) * reach).max(w.bottom.0) + 1.0;
+            let left = (r.top_left.0.max(r.bottom_left.0) * reach).max(w.left.0) + 1.0;
+            let right = (r.top_right.0.max(r.bottom_right.0) * reach).max(w.right.0) + 1.0;
+            let b = Area::from_bounds(quad.bounds);
+            let interior =
+                Area::new(b.x0 + left, b.y0 + top, b.x1 - right, b.y1 - bottom).intersect(area);
+            if !interior.is_empty() {
+                holes.push(interior);
+            }
+        }
+        // a solid quad with rounded corners or borders (a card) is its plain fill inside them
+        let interior = solid_interior(quad).map(|inner| inner.intersect(area));
+        let interior = interior.filter(|inner| inner.size() >= 0.5 * size);
+        let (pieces, worth_cutting) = if holes.is_empty() {
+            (SmallVec::from_slice(&[area]), false)
+        } else {
+            match subtract(area, &holes, MAX_PIECES) {
+                Some(pieces) if pieces.is_empty() => {
+                    cuts.push((index, QuadCut::Hidden));
+                    continue;
+                }
+                Some(pieces) => {
+                    let shown: f64 = pieces.iter().map(Area::size).sum();
+                    (pieces, shown < 0.8 * size)
+                }
+                None => (SmallVec::from_slice(&[area]), false),
+            }
+        };
+        match interior {
+            Some(inner) => {
+                let mut edges: SmallVec<[Area; 8]> = SmallVec::new();
+                let mut plain: SmallVec<[Area; 8]> = SmallVec::new();
+                for piece in &pieces {
+                    let middle = piece.intersect(inner);
+                    if middle.is_empty() {
+                        edges.push(*piece);
+                        continue;
+                    }
+                    plain.push(middle);
+                    match subtract(*piece, &[middle], MAX_PIECES) {
+                        Some(rest) => edges.extend(rest),
+                        None => {
+                            plain.pop();
+                            edges.push(*piece);
+                        }
+                    }
+                }
+                cuts.push((
+                    index,
+                    QuadCut::Visible {
+                        edges,
+                        interior: plain,
+                    },
+                ));
+            }
+            None if worth_cutting => cuts.push((
+                index,
+                QuadCut::Visible {
+                    edges: pieces,
+                    interior: SmallVec::new(),
+                },
+            )),
+            None => {}
+        }
+    }
+    cuts
+}
+
+/// Hydra patch: pictures without a transparent pixel (`opaque_picture` of their tile) drawn
+/// straight onto the canvas, upright, unfaded and fully opaque, as (draw order, the part they
+/// cover whole: inside their rounded corners, a pixel in from their edges).
+fn picture_occluders(
+    scene: &Scene,
+    target: &Area,
+    opaque_picture: impl Fn(&gpui::AtlasTile) -> bool,
+) -> Vec<(gpui::DrawOrder, Area)> {
+    let mut depth = 0usize;
+    let mut found = Vec::new();
+    for command in scene.render_commands() {
+        match command {
+            RenderCommand::BeginFilter {
+                target: FilterRenderTarget::Isolated(_),
+                ..
+            } => depth += 1,
+            RenderCommand::EndFilter {
+                target: FilterRenderTarget::Isolated(_),
+                ..
+            } => depth = depth.saturating_sub(1),
+            RenderCommand::Batch(PrimitiveBatch::PolychromeSprites { range, .. }) if depth == 0 => {
+                for sprite in &scene.polychrome_sprites[range.clone()] {
+                    if sprite.opacity < 1.0
+                        || sprite.element_transform != TransformationMatrix::unit()
+                        || fades(&sprite.content_mask)
+                    {
+                        continue;
+                    }
+                    let r = &sprite.corner_radii;
+                    let inset = r
+                        .top_left
+                        .0
+                        .max(r.top_right.0)
+                        .max(r.bottom_left.0)
+                        .max(r.bottom_right.0)
+                        * (1.0 + sprite.corner_smoothing)
+                        + 1.0;
+                    let inside = Area::from_bounds(sprite.bounds)
+                        .dilate(-inset)
+                        .intersect(Area::from_bounds(sprite.content_mask.bounds));
+                    if inside.intersects(target) && opaque_picture(&sprite.tile) {
+                        found.push((sprite.order, inside));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Hydra patch: where a solid quad with rounded corners or borders is its plain fill: inside its
+/// borders and corners, half a pixel and a pixel of slack in. `None` for a square, borderless
+/// quad (its plain fill already) and for any that isn't solid, upright and unfaded.
+fn solid_interior(quad: &gpui::Quad) -> Option<Area> {
+    let r = &quad.corner_radii;
+    let w = &quad.border_widths;
+    let square = r.top_left.0 + r.top_right.0 + r.bottom_left.0 + r.bottom_right.0 <= 0.0
+        && w.top.0 + w.right.0 + w.bottom.0 + w.left.0 <= 0.0;
+    if square
+        || quad.background.as_solid().is_none()
+        || quad.background.is_transparent()
+        || quad.element_transform != TransformationMatrix::unit()
+        || fades(&quad.content_mask)
+    {
+        return None;
+    }
+    let reach = 1.0 + quad.corner_smoothing;
+    let top = (r.top_left.0.max(r.top_right.0) * reach).max(w.top.0) + 1.5;
+    let bottom = (r.bottom_left.0.max(r.bottom_right.0) * reach).max(w.bottom.0) + 1.5;
+    let left = (r.top_left.0.max(r.bottom_left.0) * reach).max(w.left.0) + 1.5;
+    let right = (r.top_right.0.max(r.bottom_right.0) * reach).max(w.right.0) + 1.5;
+    let b = Area::from_bounds(quad.bounds);
+    let inner = Area::new(b.x0 + left, b.y0 + top, b.x1 - right, b.y1 - bottom)
+        .intersect(Area::from_bounds(quad.content_mask.bounds));
+    (!inner.is_empty()).then_some(inner)
+}
+
+/// Hydra patch: the composited overlays of `scene` (quads `Window::paint_composited_overlay`
+/// marked, `padding == 1`) by index, when each can be drawn over the presented frame instead of
+/// into the canvas: upright, unfaded, outside isolated groups, and with nothing but overlays drawn
+/// above it where it paints. `None` when there are none, or when one can't (they all draw in place
+/// then).
+pub(crate) fn composited_overlays(scene: &Scene) -> Option<SmallVec<[usize; 8]>> {
+    let overlays: SmallVec<[usize; 8]> = scene
+        .quads
+        .iter()
+        .enumerate()
+        .filter(|(_, quad)| quad.padding == 1)
+        .map(|(index, _)| index)
+        .collect();
+    if overlays.is_empty() {
+        return None;
+    }
+    let mut groups: SmallVec<[(gpui::DrawOrder, gpui::DrawOrder); 8]> = SmallVec::new();
+    let mut open: SmallVec<[gpui::DrawOrder; 8]> = SmallVec::new();
+    for boundary in &scene.filter_boundaries {
+        if boundary.is_start {
+            open.push(boundary.order);
+        } else if let Some(start) = open.pop() {
+            groups.push((start, boundary.order));
+        }
+    }
+    // anything but an overlay drawn after `order` that paints in `area`
+    let above = |order: gpui::DrawOrder, area: &Area| -> bool {
+        drawn_between(scene, order, gpui::DrawOrder::MAX, area, true)
+    };
+    for &index in &overlays {
+        let quad = &scene.quads[index];
+        if quad.element_transform != TransformationMatrix::unit()
+            || fades(&quad.content_mask)
+            || groups
+                .iter()
+                .any(|(start, end)| *start < quad.order && quad.order < *end)
+            || above(
+                quad.order,
+                // its own box, not the antialiasing slack around it (the others' areas keep
+                // theirs): a scrollbar beside a fade only touches it
+                &Area::from_bounds(quad.bounds)
+                    .intersect(Area::from_bounds(quad.content_mask.bounds))
+                    .dilate(-(EDGE_SLACK + 1.0)),
+            )
+        {
+            return None;
+        }
+    }
+    Some(overlays)
+}
+
+/// Hydra patch: whether a primitive drawn after `low` and before `high` paints in `area` (composited
+/// overlays left out when `skip_overlays`).
+fn drawn_between(
+    scene: &Scene,
+    low: gpui::DrawOrder,
+    high: gpui::DrawOrder,
+    area: &Area,
+    skip_overlays: bool,
+) -> bool {
+    fn between<T>(
+        items: &[T],
+        low: gpui::DrawOrder,
+        high: gpui::DrawOrder,
+        of: impl Fn(&T) -> gpui::DrawOrder,
+    ) -> &[T] {
+        let start = items.partition_point(|item| of(item) <= low);
+        let end = items.partition_point(|item| of(item) < high);
+        &items[start..end.max(start)]
+    }
+    between(&scene.quads, low, high, |q| q.order)
+        .iter()
+        .any(|q| !(skip_overlays && q.padding == 1) && quad_area(q).intersects(area))
+        || between(&scene.shadows, low, high, |s| s.order)
+            .iter()
+            .any(|s| shadow_area(s).intersects(area))
+        || between(&scene.underlines, low, high, |u| u.order)
+            .iter()
+            .any(|u| underline_area(u).intersects(area))
+        || between(&scene.monochrome_sprites, low, high, |s| s.order)
+            .iter()
+            .any(|s| monochrome_area(s).intersects(area))
+        || between(&scene.subpixel_sprites, low, high, |s| s.order)
+            .iter()
+            .any(|s| subpixel_area(s).intersects(area))
+        || between(&scene.polychrome_sprites, low, high, |s| s.order)
+            .iter()
+            .any(|s| polychrome_area(s).intersects(area))
+        || between(&scene.paths, low, high, |p| p.order)
+            .iter()
+            .any(|p| path_area(p).intersects(area))
+        || between(&scene.surfaces, low, high, |s| s.order)
+            .iter()
+            .any(|s| {
+                Area::from_bounds(s.bounds)
+                    .intersect(Area::from_bounds(s.content_mask.bounds))
+                    .intersects(area)
+            })
+        || between(&scene.backdrop_filters, low, high, |f| f.order)
+            .iter()
+            .any(|f| backdrop_output(f).intersects(area))
+        || between(&scene.filter_boundaries, low, high, |b| b.order)
+            .iter()
+            .any(|b| Area::from_bounds(b.bounds).intersects(area))
+}
+
+/// Hydra patch: whether a backdrop filter reads one flat color: all it reads lies inside the
+/// plain fill of an opaque solid quad drawn before it, with nothing drawn between them there.
+/// A blur of one color is that color, so the filter changes no pixel and is left out (a frosted
+/// badge on a plain panel).
+pub(crate) fn reads_flat_color(scene: &Scene, filter: &gpui::BackdropFilter) -> bool {
+    if filter.content_mask.fade_out != Default::default() {
+        return false;
+    }
+    let input = backdrop_input(filter);
+    let before = scene.quads.partition_point(|q| q.order < filter.order);
+    let Some(under) = scene.quads[..before]
+        .iter()
+        .rev()
+        .find(|q| q.padding != 1 && opaque_inside(q).is_some_and(|inside| inside.contains(&input)))
+    else {
+        return false;
+    };
+    !drawn_between(scene, under.order, filter.order, &input, false)
+}
+
+/// Hydra patch: what the composited overlays draw (everything but their draw order), to tell
+/// when the presented frame needs them drawn again.
+pub(crate) fn overlay_hash(scene: &Scene, overlays: &[usize]) -> u64 {
+    let mut hash = Hash::new(11);
+    for &index in overlays {
+        hash = hash.bytes(&bytes_of(&scene.quads[index])[ORDER.end..]);
+    }
+    hash.0
+}
+
+/// Hydra patch: what a redraw pass does with a shadow that opaque boxes drawn after it partly
+/// hide (`shadow_cuts`).
+pub(crate) enum ShadowCut {
+    /// Hidden wherever the pass redraws: leave it out.
+    Hidden,
+    /// Draw it only in these window rectangles (copies with their content mask narrowed).
+    Visible(SmallVec<[Area; 8]>),
+}
+
+/// Hydra patch: the shadows of `scene` (by index) that opaque boxes drawn after them, or their
+/// own element, hide in part of `target`, with what still shows. A shadow's blur is the costliest
+/// pixel work on a software renderer, and a card's shadow is mostly under the card (an outer
+/// shadow stops at its element's border box) and the cards drawn after it. Only upright, unfaded
+/// outer shadows, outside isolated groups, and only when at least a fifth of them is hidden.
+pub(crate) fn shadow_cuts(
+    scene: &Scene,
+    target: &Area,
+    hidden_below: gpui::DrawOrder,
+    opaque_picture: impl Fn(&gpui::AtlasTile) -> bool,
+) -> Vec<(usize, ShadowCut)> {
+    const MAX_PIECES: usize = 12;
+    if scene.shadows.is_empty() {
+        return Vec::new();
+    }
+    let mut occluders = occluders(scene, target);
+    occluders.extend(picture_occluders(scene, target, opaque_picture));
+    occluders.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut cuts = Vec::new();
+    for (index, shadow) in scene.shadows.iter().enumerate() {
+        if shadow.element_transform != TransformationMatrix::unit()
+            || shadow.inset.is_enabled()
+            || fades(&shadow.content_mask)
+        {
+            continue;
+        }
+        let area = Area::from_bounds(shadow.bounds)
+            .dilate(GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * shadow.blur_radius.0 + EDGE_SLACK)
+            .intersect(Area::from_bounds(shadow.content_mask.bounds))
+            .intersect(*target);
+        if area.is_empty() {
+            continue;
+        }
+        if shadow.order < hidden_below {
+            cuts.push((index, ShadowCut::Hidden));
+            continue;
+        }
+        let size = area.size();
+        let mut holes: SmallVec<[Area; 16]> = occluders
+            .iter()
+            .take_while(|(order, _)| *order > shadow.order)
+            .map(|(_, inside)| inside.intersect(area))
+            .filter(|hole| !hole.is_empty())
+            .collect();
+        // its own element, clear of the corners and the antialiased edge: the shadow's
+        // coverage is zero there
+        let r = &shadow.element_corner_radii;
+        let radius = r
+            .top_left
+            .0
+            .max(r.top_right.0)
+            .max(r.bottom_right.0)
+            .max(r.bottom_left.0);
+        let inset = radius * (1.0 + shadow.corner_smoothing) + 1.5;
+        let e = Area::from_bounds(shadow.element_bounds);
+        let hole =
+            Area::new(e.x0 + inset, e.y0 + inset, e.x1 - inset, e.y1 - inset).intersect(area);
+        if !hole.is_empty() {
+            holes.push(hole);
+        }
+        if holes.is_empty() {
+            continue;
+        }
+        match subtract(area, &holes, MAX_PIECES) {
+            Some(pieces) if pieces.is_empty() => cuts.push((index, ShadowCut::Hidden)),
+            Some(pieces) => {
+                let shown: f64 = pieces.iter().map(Area::size).sum();
+                if shown < 0.8 * size {
+                    cuts.push((index, ShadowCut::Visible(pieces)));
+                }
+            }
+            None => {}
+        }
+    }
+    cuts
+}
+
+/// `area`, less `hole` (where the primitive paints nothing) when that leaves a few pieces.
+fn push_painted(areas: &mut Vec<Area>, area: Area, hole: Option<Area>) {
+    if area.is_empty() {
+        return;
+    }
+    if let Some(hole) = hole
+        .map(|hole| hole.intersect(area))
+        .filter(|hole| !hole.is_empty())
+        && let Some(pieces) = subtract(area, &[hole], 8)
+    {
+        areas.extend(pieces);
+        return;
+    }
+    areas.push(area);
+}
+
+/// `area` less the union of `holes`, as rectangles in bands from top to bottom (a band's pieces
+/// grow down while the next band is cut the same way); `None` beyond `max` pieces.
+fn subtract(area: Area, holes: &[Area], max: usize) -> Option<SmallVec<[Area; 8]>> {
+    let mut ys: SmallVec<[f32; 32]> = SmallVec::new();
+    ys.push(area.y0);
+    ys.push(area.y1);
+    for hole in holes {
+        for y in [hole.y0, hole.y1] {
+            if y > area.y0 && y < area.y1 {
+                ys.push(y);
+            }
+        }
+    }
+    ys.sort_by(f32::total_cmp);
+    ys.dedup();
+    let mut pieces: SmallVec<[Area; 8]> = SmallVec::new();
+    let mut last_free: SmallVec<[(f32, f32); 8]> = SmallVec::new();
+    let mut last_pieces: SmallVec<[usize; 8]> = SmallVec::new();
+    for band in ys.windows(2) {
+        let (top, bottom) = (band[0], band[1]);
+        let mut covered: SmallVec<[(f32, f32); 16]> = holes
+            .iter()
+            .filter(|hole| hole.y0 <= top && hole.y1 >= bottom)
+            .map(|hole| (hole.x0.max(area.x0), hole.x1.min(area.x1)))
+            .filter(|(left, right)| left < right)
+            .collect();
+        covered.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut free: SmallVec<[(f32, f32); 8]> = SmallVec::new();
+        let mut x = area.x0;
+        for (left, right) in covered {
+            if left > x {
+                free.push((x, left));
+            }
+            x = x.max(right);
+        }
+        if x < area.x1 {
+            free.push((x, area.x1));
+        }
+        if !last_pieces.is_empty() && free == last_free {
+            for &piece in &last_pieces {
+                pieces[piece].y1 = bottom;
+            }
+            continue;
+        }
+        last_pieces.clear();
+        for &(left, right) in &free {
+            last_pieces.push(pieces.len());
+            pieces.push(Area::new(left, top, right, bottom));
+        }
+        last_free = free;
+        if pieces.len() > max {
+            return None;
+        }
+    }
+    Some(pieces)
+}
+
+impl Area {
+    /// Hydra patch: as scene bounds.
+    pub(crate) fn to_bounds(self) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: gpui::point(ScaledPixels(self.x0), ScaledPixels(self.y0)),
+            size: gpui::size(
+                ScaledPixels((self.x1 - self.x0).max(0.0)),
+                ScaledPixels((self.y1 - self.y0).max(0.0)),
+            ),
+        }
+    }
+}
+
 fn fades(mask: &ContentMask<ScaledPixels>) -> bool {
     let any = |e: &gpui::Edges<ScaledPixels>| {
         e.top.0 != 0.0 || e.right.0 != 0.0 || e.bottom.0 != 0.0 || e.left.0 != 0.0
@@ -470,6 +1283,8 @@ fn fades(mask: &ContentMask<ScaledPixels>) -> bool {
 struct Item {
     /// Everything but its vertical position and its clip when `movable`; everything otherwise.
     key: u64,
+    /// Everything about it.
+    hash: u64,
     /// Its box's top (scaled pixels).
     y: f32,
     /// Where it can paint (window space).
@@ -482,18 +1297,25 @@ struct Item {
     movable: bool,
     /// A solid fill: where its pixels are all the fill (inside its corners and borders).
     uniform: Option<Area>,
+    /// Where it paints nothing (inside the element of an outer shadow).
+    hole: Option<Area>,
+    /// What it reads (a backdrop filter): it moves with a scroll only when all of that moved.
+    reads: Option<Area>,
 }
 
 impl Item {
     fn fixed(key: u64, area: Area) -> Self {
         Self {
             key,
+            hash: key,
             y: 0.0,
             area,
             mask: area,
             fades: false,
             movable: false,
             uniform: None,
+            hole: None,
+            reads: None,
         }
     }
 
@@ -537,8 +1359,13 @@ pub(crate) struct DamageTracker {
     backdrops: Vec<(Area, Area)>,
     groups_reading_backdrop: Vec<Area>,
     stack: Vec<OpenGroup>,
+    /// Quads left out of this frame's hashing: composited overlays (`composited_overlays`),
+    /// drawn over the presented frame, not into the canvas.
+    skip_quads: SmallVec<[usize; 8]>,
     /// Why the last [`Damage::Full`] was full (`GPUI_DAMAGE_STATS`).
     pub(crate) full_reason: &'static str,
+    /// Hydra patch: why the last frame found no scroll to shift (damage statistics).
+    shift_miss: std::cell::Cell<&'static str>,
 }
 
 impl DamageTracker {
@@ -559,7 +1386,9 @@ impl DamageTracker {
             backdrops: Vec::new(),
             groups_reading_backdrop: Vec::new(),
             stack: Vec::new(),
+            skip_quads: SmallVec::new(),
             full_reason: "",
+            shift_miss: std::cell::Cell::new(""),
         }
     }
 
@@ -570,8 +1399,8 @@ impl DamageTracker {
 
     /// The damage of `scene` against the last frame computed here. `atlas_removals`: times the
     /// atlas was cleared; `removed_tiles`: atlas tiles removed since the last frame (a sprite
-    /// drawing one of their ids may show other pixels). `skip_backdrops`: backdrop filters
-    /// aren't drawn (software rendering), so they read nothing.
+    /// drawing one of their ids may show other pixels). `software`: WARP (rectangles merge
+    /// sooner). `skip_backdrops`: backdrop filters aren't drawn, so they read nothing.
     pub(crate) fn compute(
         &mut self,
         scene: &Scene,
@@ -579,7 +1408,9 @@ impl DamageTracker {
         height: u32,
         atlas_removals: u64,
         removed_tiles: &[gpui::AtlasTile],
+        software: bool,
         skip_backdrops: bool,
+        overlays: &[usize],
     ) -> Damage {
         let width = width.max(1);
         let height = height.max(1);
@@ -612,13 +1443,15 @@ impl DamageTracker {
         self.backdrops.clear();
         self.groups_reading_backdrop.clear();
         self.stack.clear();
+        self.skip_quads.clear();
+        self.skip_quads.extend_from_slice(overlays);
 
         self.hash_scene(scene, skip_backdrops);
 
         let valid = std::mem::replace(&mut self.valid, true);
         std::mem::swap(&mut self.previous, &mut self.current);
         let damage = if valid {
-            self.diff(skip_backdrops)
+            self.diff(software, skip_backdrops)
         } else {
             self.full_reason = reason;
             Damage::Full
@@ -629,7 +1462,7 @@ impl DamageTracker {
 
     /// The damage against the last frame. Tiles: `previous` holds this frame's now, `current`
     /// the last frame's. Items: `items` this frame's, `previous_items` the last frame's.
-    fn diff(&mut self, skip_backdrops: bool) -> Damage {
+    fn diff(&mut self, software: bool, skip_backdrops: bool) -> Damage {
         let window = Area::new(0.0, 0.0, self.width as f32, self.height as f32);
         // the changed tiles, as runs along each row
         let mut dirty: Vec<Area> = Vec::new();
@@ -671,10 +1504,7 @@ impl DamageTracker {
                     Some(area) => {
                         shift = Some(Shift { area, dy });
                         let mut areas = self.shift_damage(dy, region, shifted);
-                        // changes outside the scrolled region, as without a scroll
-                        for run in &dirty {
-                            areas.extend(run.minus(region));
-                        }
+                        areas.extend(self.damage_outside(region));
                         areas
                     }
                     None => dirty,
@@ -707,13 +1537,21 @@ impl DamageTracker {
             return Damage::Full;
         }
 
+        // On a software renderer a pass costs as much as tens of thousands of pixels (every
+        // draw call of the scene again), so rectangles merge much sooner there.
+        let (max, pass_cost) = if software {
+            software_clustering()
+        } else {
+            (MAX_RECTS, PASS_COST)
+        };
         let areas = cluster(
             areas
                 .into_iter()
                 .map(|area| area.intersect(window))
                 .filter(|area| !area.is_empty())
                 .collect(),
-            MAX_RECTS,
+            max,
+            pass_cost,
         );
         let rects: SmallVec<[RECT; MAX_RECTS]> = areas
             .iter()
@@ -727,8 +1565,50 @@ impl DamageTracker {
             .map(|r| (r.right - r.left) as f64 * (r.bottom - r.top) as f64)
             .sum::<f64>();
         if redrawn >= FULL_SHARE * window.size() {
-            self.full_reason = "changes cover the window";
+            if std::env::var_os("GPUI_DAMAGE_STATS").is_some_and(|v| v == "2") {
+                eprintln!(
+                    "rects shift={:?} (too much, whole): {}",
+                    shift.map(|s| s.dy),
+                    rects
+                        .iter()
+                        .map(|r| format!(
+                            "[{},{} {}x{}]",
+                            r.left,
+                            r.top,
+                            r.right - r.left,
+                            r.bottom - r.top
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+            }
+            self.full_reason = match self.shift_miss.get() {
+                "" => "changes cover the window",
+                miss => miss,
+            };
             return Damage::Full;
+        }
+        if std::env::var_os("GPUI_DAMAGE_STATS").is_some_and(|v| v == "2") {
+            eprintln!(
+                "rects shift={:?}{}: {}",
+                shift.map(|s| s.dy),
+                if shift.is_none() {
+                    format!(" ({})", self.shift_miss.get())
+                } else {
+                    String::new()
+                },
+                rects
+                    .iter()
+                    .map(|r| format!(
+                        "[{},{} {}x{}]",
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
         }
         Damage::Partial(Frame { rects, shift })
     }
@@ -763,37 +1643,95 @@ impl DamageTracker {
                 }
             }
         }
+        self.shift_miss
+            .set("no scroll: nothing moved by whole pixels");
         let (&dy, &count) = distances.iter().max_by_key(|(_, count)| **count)?;
         if count < SHIFT_MIN_MATCHES {
+            self.shift_miss.set("no scroll: too few moved alike");
             return None;
         }
 
-        // the scroller: the clip that stayed put around the most of what moved by `dy`
+        // the scroller: the clip that stayed put around the most of what moved by `dy`. Hydra
+        // patch: failing that, the part of it that stayed when the clip itself moved or grew (a
+        // toolbar folding away above a list moves the list and its clip; their overlap still
+        // shifts). A clip moving with the content (a box inside the scroller) is neither.
         let mut clips: FxHashMap<[i32; 4], u32> = FxHashMap::default();
+        let mut overlaps: FxHashMap<[i32; 4], u32> = FxHashMap::default();
+        let mut carried: SmallVec<[Area; 64]> = SmallVec::new();
+        let key = |m: Area| {
+            [
+                m.x0.round() as i32,
+                m.y0.round() as i32,
+                m.x1.round() as i32,
+                m.y1.round() as i32,
+            ]
+        };
         for item in self.items.iter().filter(|item| item.movable) {
             let Some(previous) = by_key.get(&item.key) else {
                 continue;
             };
-            let moved = previous.iter().any(|&index| {
+            let mut overlap = None;
+            let mut stayed_put = false;
+            let mut moved_with = false;
+            for &index in previous.iter() {
                 let old = &self.previous_items[index];
-                (item.y - old.y - dy as f32).abs() < 0.01 && old.mask.same(&item.mask)
-            });
-            if moved {
-                let m = item.mask;
-                *clips
-                    .entry([
-                        m.x0.round() as i32,
-                        m.y0.round() as i32,
-                        m.x1.round() as i32,
-                        m.y1.round() as i32,
-                    ])
-                    .or_default() += 1;
+                if (item.y - old.y - dy as f32).abs() >= 0.01 {
+                    continue;
+                }
+                if old.mask.same(&item.mask) {
+                    stayed_put = true;
+                    break;
+                }
+                if old.mask.offset_y(dy as f32).same(&item.mask) {
+                    moved_with = true;
+                } else if overlap.is_none() {
+                    let both = old.mask.intersect(item.mask);
+                    overlap = (!both.is_empty()).then_some(both);
+                }
+            }
+            if stayed_put {
+                *clips.entry(key(item.mask)).or_default() += 1;
+            } else if let Some(both) = overlap {
+                *overlaps.entry(key(both)).or_default() += 1;
+            } else if moved_with {
+                carried.push(item.mask);
             }
         }
-        let (clip, &count) = clips.iter().max_by_key(|(_, count)| **count)?;
-        if count < SHIFT_MIN_MATCHES {
-            return None;
+        // Hydra patch: what moved inside a box that moved with the content (a card clipped to
+        // its rounded corners) backs the smallest unmoved clip around that box. A page of such
+        // cards has few primitives straight under the scroller's clip, too few on some frames.
+        if !clips.is_empty() {
+            for mask in carried {
+                let inside = |clip: &[i32; 4]| {
+                    mask.x0 >= clip[0] as f32 - 0.5
+                        && mask.y0 >= clip[1] as f32 - 0.5
+                        && mask.x1 <= clip[2] as f32 + 0.5
+                        && mask.y1 <= clip[3] as f32 + 0.5
+                };
+                let smallest = clips
+                    .keys()
+                    .filter(|clip| inside(clip))
+                    .min_by_key(|clip| (clip[2] - clip[0]) as i64 * (clip[3] - clip[1]) as i64)
+                    .copied();
+                if let Some(clip) = smallest
+                    && let Some(count) = clips.get_mut(&clip)
+                {
+                    *count += 1;
+                }
+            }
         }
+        self.shift_miss.set("no scroll: no clip around what moved");
+        let best = |clips: &FxHashMap<[i32; 4], u32>| {
+            clips
+                .iter()
+                .max_by_key(|(_, count)| **count)
+                .filter(|(_, count)| **count >= SHIFT_MIN_MATCHES)
+                .map(|(clip, count)| (*clip, *count))
+        };
+        let Some((clip, _)) = best(&clips).or_else(|| best(&overlaps)) else {
+            self.shift_miss.set("no scroll: too few moved in one clip");
+            return None;
+        };
         let region = Area::new(
             clip[0] as f32,
             clip[1] as f32,
@@ -803,10 +1741,15 @@ impl DamageTracker {
         .intersect(window)
         .inner_pixels();
         if region.x1 - region.x0 < TILE as f32 || region.y1 - region.y0 <= dy.abs() as f32 + 16.0 {
+            self.shift_miss
+                .set("no scroll: region too small for the distance");
             return None;
         }
-        // more of what is in the region moved than stayed
+        // more of what is in the region moved than stayed. Hydra patch: by area, not count: a
+        // still column of text beside the scrolled one counts a glyph as much as a card, but a
+        // shift redraws only what stayed, and no shift redraws all that moved.
         let (mut moved, mut stayed) = (0u32, 0u32);
+        let (mut moved_area, mut stayed_area) = (0.0f64, 0.0f64);
         for item in self
             .items
             .iter()
@@ -816,35 +1759,100 @@ impl DamageTracker {
                 continue;
             };
             let distance = |index: &usize| item.y - self.previous_items[*index].y;
+            let size = item.area.intersect(region).size();
             if previous.iter().any(|index| distance(index).abs() < 0.01) {
                 stayed += 1;
+                // what a shift draws of it again: a solid fill only its corners and borders,
+                // an outer shadow only outside its element
+                let hidden = item.uniform.or(item.hole).map_or(0.0, |inside| {
+                    inside.intersect(item.area).intersect(region).size()
+                });
+                stayed_area += (size - hidden).max(0.0);
             } else if previous
                 .iter()
                 .any(|index| (distance(index) - dy as f32).abs() < 0.01)
             {
                 moved += 1;
+                moved_area += size;
             }
         }
-        if moved < SHIFT_MIN_MATCHES || moved < stayed {
+        let _ = stayed;
+        if moved < SHIFT_MIN_MATCHES || moved_area < stayed_area {
+            self.shift_miss.set("no scroll: more stayed than moved");
             return None;
         }
-        // what a backdrop filter over the region reads isn't a plain move
-        if !skip_backdrops
-            && self
-                .backdrops
-                .iter()
-                .any(|(_, input)| input.intersects(&region))
-        {
-            return None;
-        }
+        // A backdrop filter over the region doesn't stop the shift: it is a fixed item, drawn
+        // again where it is and where its old pixels moved, and `diff` then redraws everything
+        // it reads (in draw order) before it blurs that again.
+        let _ = skip_backdrops;
         if self
             .groups_reading_backdrop
             .iter()
             .any(|group| group.intersects(&region))
         {
+            self.shift_miss
+                .set("no scroll: a group reads the backdrop there");
             return None;
         }
+        self.shift_miss.set("");
         Some((dy, region))
+    }
+
+    /// The changed tiles' parts outside the scrolled `region`. A tile the region's edge crosses
+    /// changed because of what scrolled in it; its outside part is damaged only if what paints
+    /// there (in order) differs from the last frame.
+    fn damage_outside(&self, region: Area) -> Vec<Area> {
+        let tile = TILE as f32;
+        let mut areas = Vec::new();
+        // (tile box, last frame's hash, this frame's hash) of the changed tiles on the edge
+        let mut edge: Vec<(Area, Hash, Hash)> = Vec::new();
+        for row in 0..self.rows {
+            for column in 0..self.columns {
+                let index = row * self.columns + column;
+                if self.previous[index] == self.current[index] {
+                    continue;
+                }
+                let area = Area::new(
+                    column as f32 * tile,
+                    row as f32 * tile,
+                    (column + 1) as f32 * tile,
+                    (row + 1) as f32 * tile,
+                );
+                if !area.intersects(&region) {
+                    areas.push(area);
+                } else if !region.contains(&area) {
+                    edge.push((area, Hash::new(0), Hash::new(0)));
+                }
+            }
+        }
+        if edge.is_empty() {
+            return areas;
+        }
+        let grown = region.dilate(EDGE_SLACK + 1.0);
+        let ring = edge
+            .iter()
+            .fold(edge[0].0, |all, (area, _, _)| all.union(*area));
+        for (items, current) in [(&self.previous_items, false), (&self.items, true)] {
+            for item in items.iter() {
+                // (boxes carry a couple of pixels of antialiasing slack past their clip)
+                if !item.area.intersects(&ring) || grown.contains(&item.area) {
+                    continue;
+                }
+                let outside = item.area.minus(grown);
+                for (area, before, now) in &mut edge {
+                    if outside.iter().any(|part| part.intersects(area)) {
+                        let hash = if current { now } else { before };
+                        *hash = hash.u64(item.hash);
+                    }
+                }
+            }
+        }
+        for (area, before, now) in edge {
+            if before.0 != now.0 {
+                areas.extend(area.minus(region));
+            }
+        }
+        areas
     }
 
     /// What to draw in `region` after its pixels moved by `dy` (`shifted`: where the moved
@@ -883,6 +1891,11 @@ impl DamageTracker {
                                     .same(&item.area.intersect(shifted))
                                 && (!(item.fades || old.fades)
                                     || old.mask.offset_y(dy).same(&item.mask))
+                                // a backdrop filter reads only pixels that moved with it
+                                && item.reads.is_none_or(|reads| shifted.contains(&reads))
+                                && old
+                                    .reads
+                                    .is_none_or(|reads| shifted.contains(&reads.offset_y(dy)))
                         })
                     });
                 if let Some(found) = found {
@@ -909,12 +1922,16 @@ impl DamageTracker {
                     continue;
                 }
             }
-            areas.push(item.area.intersect(region));
+            push_painted(&mut areas, item.area.intersect(region), item.hole);
         }
         // what didn't move with the content left its old pixels behind, shifted
         for (index, old) in self.previous_items.iter().enumerate() {
             if !used[index] {
-                areas.push(old.area.offset_y(dy).intersect(shifted));
+                push_painted(
+                    &mut areas,
+                    old.area.offset_y(dy).intersect(shifted),
+                    old.hole.map(|hole| hole.offset_y(dy)),
+                );
             }
         }
         areas.retain(|area| !area.is_empty());
@@ -1001,19 +2018,42 @@ impl DamageTracker {
                     let key = Hash::new(1)
                         .bytes_skipping(bytes, &skip)
                         .f32(shadow.element_bounds.origin.y.0 - shadow.bounds.origin.y.0);
-                    let item = movable_item(
+                    let mut item = movable_item(
                         key,
                         shadow.bounds.origin.y.0,
                         area,
                         &shadow.content_mask,
                         &shadow.element_transform,
                     );
+                    // an outer shadow paints nothing well inside its element
+                    if !shadow.inset.is_enabled() {
+                        let r = &shadow.element_corner_radii;
+                        let radius = r
+                            .top_left
+                            .0
+                            .max(r.top_right.0)
+                            .max(r.bottom_right.0)
+                            .max(r.bottom_left.0);
+                        let inset = radius * (1.0 + shadow.corner_smoothing) + 1.5;
+                        let e = Area::from_bounds(shadow.element_bounds);
+                        let hole =
+                            Area::new(e.x0 + inset, e.y0 + inset, e.x1 - inset, e.y1 - inset)
+                                .transformed(&shadow.element_transform);
+                        if !hole.is_empty()
+                            && shadow.element_transform == TransformationMatrix::unit()
+                        {
+                            item.hole = Some(hole);
+                        }
+                    }
                     self.add(hash, area, item);
                 }
             }
             PrimitiveBatch::Quads { range, .. } => {
                 type T = gpui::Quad;
-                for quad in &scene.quads[range.clone()] {
+                for (index, quad) in scene.quads[range.clone()].iter().enumerate() {
+                    if self.skip_quads.contains(&(range.start + index)) {
+                        continue;
+                    }
                     let area = element_area(
                         Area::from_bounds(quad.bounds).dilate(EDGE_SLACK),
                         &quad.content_mask,
@@ -1050,6 +2090,16 @@ impl DamageTracker {
                         .mask(&path.content_mask)
                         .bytes(bytes_of(&path.color))
                         .u64(path.vertices.len() as u64);
+                    // Hydra patch: everything but its vertical position and clips, its vertices
+                    // taken from its box's top: moved down by whole pixels, a path rasterizes
+                    // to the same pixels moved, so a scroll shifts it like any primitive.
+                    let top = path.bounds.origin.y.0;
+                    let mut key = Hash::new(3)
+                        .f32(path.bounds.origin.x.0)
+                        .f32(path.bounds.size.width.0)
+                        .f32(path.bounds.size.height.0)
+                        .bytes(bytes_of(&path.color))
+                        .u64(path.vertices.len() as u64);
                     for vertex in &path.vertices {
                         hash = hash
                             .f32(vertex.xy_position.x.0)
@@ -1057,8 +2107,25 @@ impl DamageTracker {
                             .f32(vertex.st_position.x)
                             .f32(vertex.st_position.y)
                             .bounds(&vertex.content_mask.bounds);
+                        key = key
+                            .f32(vertex.xy_position.x.0)
+                            .f32(vertex.xy_position.y.0 - top)
+                            .f32(vertex.st_position.x)
+                            .f32(vertex.st_position.y);
                     }
-                    self.add(hash, area, Item::fixed(hash.0, area));
+                    let item = Item {
+                        key: key.0,
+                        hash: 0,
+                        y: top,
+                        area,
+                        mask: Area::from_bounds(path.content_mask.bounds),
+                        fades: fades(&path.content_mask),
+                        movable: true,
+                        uniform: None,
+                        hole: None,
+                        reads: None,
+                    };
+                    self.add(hash, area, item);
                 }
             }
             PrimitiveBatch::Underlines(range) => {
@@ -1173,6 +2240,10 @@ impl DamageTracker {
             }
             PrimitiveBatch::BackdropFilters(range) => {
                 for filter in &scene.backdrop_filters[range.clone()] {
+                    // one over a single flat color draws nothing (`reads_flat_color`)
+                    if self.stack.is_empty() && reads_flat_color(scene, filter) {
+                        continue;
+                    }
                     let output = backdrop_output(filter);
                     let hash = Hash::new(9)
                         .bounds(&filter.bounds)
@@ -1187,7 +2258,29 @@ impl DamageTracker {
                             None => self.backdrops.push((output, backdrop_input(filter))),
                         }
                     }
-                    self.add(hash, output, Item::fixed(hash.0, output));
+                    // Hydra patch: it moves with a scroll like any primitive, when all it reads
+                    // moved with it (`shift_damage`): the blurred pixels then moved too.
+                    let key = Hash::new(9)
+                        .f32(filter.bounds.origin.x.0)
+                        .f32(filter.bounds.size.width.0)
+                        .f32(filter.bounds.size.height.0)
+                        .corners(&filter.corner_radii)
+                        .f32(filter.corner_smoothing)
+                        .filters(&filter.filters)
+                        .f32(filter.opacity);
+                    let item = Item {
+                        key: key.0,
+                        hash: 0,
+                        y: filter.bounds.origin.y.0,
+                        area: output,
+                        mask: Area::from_bounds(filter.content_mask.bounds),
+                        fades: fades(&filter.content_mask),
+                        movable: !skip_backdrops,
+                        uniform: None,
+                        hole: None,
+                        reads: Some(backdrop_input(filter)),
+                    };
+                    self.add(hash, output, item);
                 }
             }
             PrimitiveBatch::FilterBoundary(_) => {}
@@ -1206,12 +2299,13 @@ impl DamageTracker {
 
     /// Hash a primitive into the open group, or into the tiles it paints (and the frame's
     /// top-level items).
-    fn add(&mut self, hash: Hash, area: Area, item: Item) {
+    fn add(&mut self, hash: Hash, area: Area, mut item: Item) {
         match self.stack.last_mut() {
             Some(group) => group.hash = group.hash.u64(hash.0),
             None => {
                 self.paint(hash, area);
                 if !area.is_empty() {
+                    item.hash = hash.0;
                     self.items.push(item);
                 }
             }
@@ -1255,26 +2349,54 @@ fn movable_item(
 ) -> Item {
     Item {
         key: key.0,
+        hash: 0,
         y,
         area,
         mask: Area::from_bounds(mask.bounds),
         fades: fades(mask),
         movable: *element_transform == TransformationMatrix::unit(),
         uniform: None,
+        hole: None,
+        reads: None,
     }
 }
 
 /// Where a solid quad's pixels are all its fill: inside its borders and its corners' reach,
 /// in its clip (none with a transform, a gradient or a fading clip).
 fn uniform_inside(quad: &gpui::Quad) -> Option<Area> {
-    if quad.element_transform != TransformationMatrix::unit()
-        || quad.background.as_solid().is_none()
-        || fades(&quad.content_mask)
-    {
+    if quad.background.as_solid().is_none() {
+        return None;
+    }
+    fill_inside(quad)
+}
+
+/// Hydra patch: where `quad`'s fill hides what is under it: an opaque solid fill, inside its
+/// borders and rounded corners. Not a gradient: its dither adds a little noise to its alpha, so
+/// what is under it still shows by a level or two.
+fn opaque_inside(quad: &gpui::Quad) -> Option<Area> {
+    if !quad.background.is_opaque() || quad.background.as_solid().is_none() {
+        return None;
+    }
+    fill_inside(quad)
+}
+
+/// Where `quad` paints its fill alone (inside its borders and rounded corners), when drawn
+/// upright and unfaded.
+fn fill_inside(quad: &gpui::Quad) -> Option<Area> {
+    if quad.element_transform != TransformationMatrix::unit() || fades(&quad.content_mask) {
         return None;
     }
     let r = &quad.corner_radii;
     let w = &quad.border_widths;
+    // Hydra patch: a square, borderless quad fills every pixel whose center is inside its bounds
+    // and its content mask (no antialiased edge), so it hides exactly those.
+    let square = r.top_left.0 + r.top_right.0 + r.bottom_left.0 + r.bottom_right.0 <= 0.0
+        && w.top.0 + w.right.0 + w.bottom.0 + w.left.0 <= 0.0;
+    if square {
+        let inside =
+            Area::from_bounds(quad.bounds).intersect(Area::from_bounds(quad.content_mask.bounds));
+        return (!inside.is_empty()).then_some(inside);
+    }
     let reach = 1.0 + quad.corner_smoothing;
     let top = (r.top_left.0.max(r.top_right.0) * reach).max(w.top.0) + 1.0;
     let bottom = (r.bottom_left.0.max(r.bottom_right.0) * reach).max(w.bottom.0) + 1.0;
@@ -1288,10 +2410,10 @@ fn uniform_inside(quad: &gpui::Quad) -> Option<Area> {
 
 /// At most `max` boxes covering `areas`: boxes inside others go, overlapping ones merge, then
 /// the pair whose union adds the least merges until few enough are left.
-fn cluster(areas: Vec<Area>, max: usize) -> Vec<Area> {
+fn cluster(areas: Vec<Area>, max: usize, pass_cost: f64) -> Vec<Area> {
     // many boxes (a scroll past a long list): their tiles' runs along each row first, so the
     // merging below stays cheap
-    let mut sorted = if areas.len() > 32 {
+    let mut sorted = if areas.len() > 400 {
         tile_runs(&areas)
     } else {
         areas
@@ -1307,11 +2429,10 @@ fn cluster(areas: Vec<Area>, max: usize) -> Vec<Area> {
         let mut best: Option<(usize, usize, f64)> = None;
         for i in 0..areas.len() {
             for j in i + 1..areas.len() {
-                let cost = if areas[i].intersects(&areas[j]) {
-                    -1.0
-                } else {
-                    areas[i].union(areas[j]).size() - areas[i].size() - areas[j].size()
-                };
+                // pixels the union adds over drawing both (their overlap counted once)
+                let overlap = areas[i].intersect(areas[j]).size();
+                let cost =
+                    areas[i].union(areas[j]).size() - (areas[i].size() + areas[j].size() - overlap);
                 if best.is_none_or(|(_, _, best)| cost < best) {
                     best = Some((i, j, cost));
                 }
@@ -1320,7 +2441,8 @@ fn cluster(areas: Vec<Area>, max: usize) -> Vec<Area> {
         let Some((i, j, cost)) = best else {
             break;
         };
-        if areas.len() <= max && cost > 0.0 {
+        // merging is free below what a pass over the scene costs in pixels
+        if areas.len() <= max && cost > pass_cost {
             break;
         }
         let merged = areas[i].union(areas[j]);

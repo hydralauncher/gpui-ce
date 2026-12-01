@@ -98,6 +98,7 @@ macro_rules! define_pipelines {
 define_pipelines! {
     QUADS: "quads", vertex_quad, fragment_quad, TriangleStrip, Instances, Rectangle;
     SMOOTHED_QUADS: "smoothed_quads", vertex_smoothed_quad, fragment_smoothed_quad, TriangleStrip, Instances, Rectangle;
+    PLAIN_QUADS: "plain_quads", vertex_plain_quad, fragment_plain_quad, TriangleStrip, Instances, Rectangle;
     SHADOWS: "shadows", vertex_shadow, fragment_shadow, TriangleStrip, Instances, Rectangle;
     SMOOTHED_SHADOWS: "smoothed_shadows", vertex_smoothed_shadow, fragment_smoothed_shadow, TriangleStrip, Instances, Rectangle;
     PATH_RASTERIZATION: "path_rasterization", vertex_path_rasterization, fragment_path_rasterization, TriangleList, Instances, Dynamic;

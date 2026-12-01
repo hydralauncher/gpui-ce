@@ -13,9 +13,9 @@ use windows::Win32::{
             D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
         },
         Dxgi::{
-            CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_DEBUG,
-            DXGI_CREATE_FACTORY_FLAGS, DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIDevice,
-            IDXGIFactory6,
+            CreateDXGIFactory2, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE,
+            DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS, DXGI_ERROR_NOT_FOUND,
+            IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
         },
     },
 };
@@ -111,10 +111,19 @@ fn get_dxgi_factory(debug_layer_available: bool) -> Result<IDXGIFactory6> {
 
 /// Hydra patch: whether `adapter` is WARP ("Microsoft Basic Render Driver"), Direct3D 11 on the
 /// CPU. It is what's left on a PC whose GPU has no Direct3D 11 driver (an i3-2100's HD 2000 tops
-/// out at 10.1); the renderer draws less there (no backdrop blurs, 30 frames a second).
+/// out at 10.1); the renderer draws less there (no backdrop blurs or shadows, 20 frames a second).
 pub(crate) fn is_software_adapter(adapter: &IDXGIAdapter1) -> bool {
-    unsafe { adapter.GetDesc1() }
-        .is_ok_and(|desc| desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0)
+    unsafe { adapter.GetDesc1() }.is_ok_and(|desc| is_software_desc(&desc))
+}
+
+/// WARP as DXGI lists it on a PC (or VM) with no Direct3D 11 GPU doesn't carry
+/// `DXGI_ADAPTER_FLAG_SOFTWARE`, only Microsoft's vendor id and the Basic Render Driver's device
+/// id; the flag is set on the adapter of a device created with `D3D_DRIVER_TYPE_WARP`.
+pub(crate) fn is_software_desc(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    const MICROSOFT: u32 = 0x1414;
+    const BASIC_RENDER_DRIVER: u32 = 0x8c;
+    desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+        || (desc.VendorId == MICROSOFT && desc.DeviceId == BASIC_RENDER_DRIVER)
 }
 
 /// Hydra patch: `GPUI_FORCE_WARP=1` renders on WARP even with a GPU, to reproduce a PC without
@@ -196,7 +205,7 @@ fn warp_device(
         D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_DEBUG
     } else {
         D3D11_CREATE_DEVICE_BGRA_SUPPORT
-    };
+    } | extra_device_flags();
     unsafe {
         D3D11CreateDevice(
             None,
@@ -217,6 +226,19 @@ fn warp_device(
     Ok((adapter, device, context, feature_level, factory))
 }
 
+/// Hydra patch (measuring): `GPUI_D3D_FLAGS` (a number, `0x` for hex) adds device creation
+/// flags, such as 0x8 (`D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`).
+fn extra_device_flags() -> windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG {
+    let value = std::env::var("GPUI_D3D_FLAGS").ok().and_then(|v| {
+        let v = v.trim();
+        match v.strip_prefix("0x") {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => v.parse().ok(),
+        }
+    });
+    windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG(value.unwrap_or(0) as _)
+}
+
 #[inline]
 fn get_device(
     adapter: &IDXGIAdapter1,
@@ -229,7 +251,7 @@ fn get_device(
         D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_DEBUG
     } else {
         D3D11_CREATE_DEVICE_BGRA_SUPPORT
-    };
+    } | extra_device_flags();
     unsafe {
         D3D11CreateDevice(
             adapter,

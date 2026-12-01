@@ -198,13 +198,15 @@ pub mod blur {
             alpha *= saturate((position.x - bounds.origin.x) / uniforms.direction.x);
         }
         if uniforms.direction.y > 0.0 {
-            alpha *= saturate((bounds.origin.x + bounds.size.x - position.x) / uniforms.direction.y);
+            alpha *=
+                saturate((bounds.origin.x + bounds.size.x - position.x) / uniforms.direction.y);
         }
         if uniforms.standard_deviation > 0.0 {
             alpha *= saturate((position.y - bounds.origin.y) / uniforms.standard_deviation);
         }
         if uniforms.sample_step > 0.0 {
-            alpha *= saturate((bounds.origin.y + bounds.size.y - position.y) / uniforms.sample_step);
+            alpha *=
+                saturate((bounds.origin.y + bounds.size.y - position.y) / uniforms.sample_step);
         }
         alpha
     }
@@ -225,7 +227,10 @@ pub mod blur {
             uniforms.direction.y + uniforms.sample_step,
         );
         // the distance inside the box along each source axis, in output pixels
-        let x_rate = max(sqrt(m.top_left * m.top_left + m.top_right * m.top_right), 0.0001);
+        let x_rate = max(
+            sqrt(m.top_left * m.top_left + m.top_right * m.top_right),
+            0.0001,
+        );
         let y_rate = max(
             sqrt(m.bottom_right * m.bottom_right + m.bottom_left * m.bottom_left),
             0.0001,
@@ -277,9 +282,25 @@ pub mod blur {
     #[vertex]
     pub fn vertex_blur_fullscreen(#[builtin(vertex_index)] vertex_id: u32) -> BlurVarying {
         let vertex = fullscreen_vertex(vertex_id);
+        // Hydra patch: a pass limited to a region of its target (`content_mask`, in target
+        // pixels; empty: all of it) covers only that region (the triangle spans twice it),
+        // with the texture coordinates the whole-target triangle has there. A software
+        // rasterizer walks a triangle's whole area before the scissor: a blur of a small
+        // badge cost three passes over the whole target.
+        let region = get!(BLUR_LOCALS).content_mask;
+        let mut texture_coordinates = vertex.texture_coordinates;
+        if region.size.x > 0.0 && region.size.y > 0.0 {
+            let size = get!(BLUR_LOCALS).target_size;
+            texture_coordinates = region.origin / size + texture_coordinates * (region.size / size);
+        }
         BlurVarying {
-            position: vertex.clip_position,
-            texture_coordinates: vertex.texture_coordinates,
+            position: vec4f(
+                texture_coordinates.x * 2.0 - 1.0,
+                1.0 - texture_coordinates.y * 2.0,
+                0.0,
+                1.0,
+            ),
+            texture_coordinates,
             clip_distances: unclipped_distances(),
         }
     }

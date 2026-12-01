@@ -207,6 +207,8 @@ fn write_shader_globals(renderer: &mut WgpuRenderer) {
             renderer.target.alpha_mode() == wgpu::CompositeAlphaMode::PreMultiplied,
         ),
         padding: 0,
+        // Hydra patch: no pass rectangle (the whole target).
+        pass_clip: wgsl_rs::std::vec4f(0.0, 0.0, 0.0, 0.0),
     };
     let path_globals = GlobalUniforms {
         premultiplied_alpha: ShaderBool::Disabled,

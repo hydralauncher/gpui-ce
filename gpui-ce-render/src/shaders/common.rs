@@ -133,6 +133,10 @@ mod source {
         pub viewport_size: Vec2f,
         pub premultiplied_alpha: ShaderBool,
         pub padding: u32,
+        /// Hydra patch: the window rectangle (min x, min y, max x, max y, device pixels) the
+        /// current pass redraws, or all zeros for none. Quads are rasterized only inside it
+        /// (`visible_quad_bounds`).
+        pub pass_clip: Vec4f,
     }
 
     #[repr(C)]
@@ -458,6 +462,38 @@ mod source {
         Bounds {
             origin: bounds.origin - vec2f(margin, margin),
             size: bounds.size + vec2f(2.0 * margin, 2.0 * margin),
+        }
+    }
+
+    /// Hydra patch: the part of an upright element's `bounds` that can show: inside its
+    /// content mask and the pass's redrawn rectangle (`GlobalUniforms::pass_clip`). Pixels
+    /// outside either are clipped or scissored away anyway, but a software rasterizer (WARP)
+    /// still walks a primitive's whole area: a page background thousands of pixels tall cost
+    /// its full size in every redrawn strip.
+    pub fn visible_quad_bounds(
+        bounds: Bounds,
+        content_mask: Bounds,
+        element_transform: TransformationMatrix,
+    ) -> Bounds {
+        if !is_linear_identity(element_transform) {
+            return bounds;
+        }
+        let mut low = max(bounds.origin, content_mask.origin);
+        let mut high = min(
+            bounds.origin + bounds.size,
+            content_mask.origin + content_mask.size,
+        );
+        let clip = get!(GLOBALS).pass_clip;
+        if clip.z > clip.x && clip.w > clip.y {
+            // the clip is in window space; element space is offset by the translation
+            let offset = element_transform.translation;
+            low = max(low, vec2f(clip.x, clip.y) - offset);
+            high = min(high, vec2f(clip.z, clip.w) - offset);
+        }
+        high = max(high, low);
+        Bounds {
+            origin: low,
+            size: high - low,
         }
     }
 

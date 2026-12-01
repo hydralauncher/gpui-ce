@@ -1616,7 +1616,8 @@ pub struct Quad {
     /// How smooth the corners are, from `0.0` for circular arcs to `1.0`. Set by
     /// [`crate::PaintQuad::corner_smoothing`] when passed to [`crate::Window::paint_quad`].
     pub corner_smoothing: f32,
-    /// Padding for the GPU struct layout. [`crate::Window`] always sets it to `0`.
+    /// Padding for the GPU struct layout. Hydra patch: `1` marks a composited overlay
+    /// ([`crate::Window::paint_composited_overlay`]); otherwise `0`.
     pub padding: u32,
     /// Hydra patch: the element transform (element space to window space),
     /// applied in the vertex shader. [`Scene::insert_primitive`] sets it.

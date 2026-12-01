@@ -451,7 +451,7 @@ impl WindowsPlatform {
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
-                // Hydra patch: on WARP (Direct3D on the CPU) windows draw at most 20 times a
+                // Hydra patch: on WARP (Direct3D on the CPU) windows draw at most 30 times a
                 // second, whatever the display's refresh rate: each frame costs CPU time the
                 // app needs.
                 let mut software = is_software_adapter(&directx_device.adapter);
@@ -478,9 +478,9 @@ impl WindowsPlatform {
                     }
                     if software {
                         let now = std::time::Instant::now();
-                        if last_redraw
-                            .is_some_and(|last| now.duration_since(last) < SOFTWARE_FRAME_INTERVAL)
-                        {
+                        if last_redraw.is_some_and(|last| {
+                            now.duration_since(last) < software_frame_interval()
+                        }) {
                             continue;
                         }
                         last_redraw = Some(now);
@@ -511,9 +511,21 @@ impl WindowsPlatform {
     }
 }
 
-/// Hydra patch: the shortest time between redraws on WARP: 20 a second (a little under 50 ms,
-/// so a 60 Hz display's third vsync still counts).
-const SOFTWARE_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(48);
+/// Hydra patch: the shortest time between redraws on WARP: 30 a second (a little under the
+/// period, so a 60 Hz display's second vsync still counts). `GPUI_SOFTWARE_FPS` (measuring)
+/// sets another rate.
+fn software_frame_interval() -> std::time::Duration {
+    static INTERVAL: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let fps = std::env::var("GPUI_SOFTWARE_FPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|fps| *fps >= 1.0)
+            .unwrap_or(30.0);
+        // a little under the period, so the display's vsync that ends it still counts
+        std::time::Duration::from_secs_f32(0.96 / fps)
+    })
+}
 
 fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
     // `Start-Process` accepts a single native command line, so quote each argument according to

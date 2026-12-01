@@ -73,6 +73,29 @@ pub mod shadow {
         coverage
     }
 
+    /// Hydra patch: whether `position` is well inside the element of an outer shadow, where
+    /// its coverage is zero (outer shadows stop at the element's border box, CSS): the
+    /// fragment skips the blur integral there, the costliest per-pixel work on a software
+    /// renderer, and draws what it would have (nothing).
+    pub fn inside_element_hole(shadow: Shadow, position: Vec2f) -> bool {
+        if is_enabled(shadow.inset) {
+            return false;
+        }
+        let radii = shadow.element_corner_radii;
+        let radius = max(
+            max(radii.top_left, radii.top_right),
+            max(radii.bottom_right, radii.bottom_left),
+        );
+        // clear of the corners (smoothing reaches past the radius) and the antialiased edge
+        let inset = radius * (1.0 + shadow.corner_smoothing) + 1.5;
+        let local = position - shadow.element_bounds.origin;
+        let size = shadow.element_bounds.size;
+        local.x >= inset
+            && local.y >= inset
+            && local.x <= size.x - inset
+            && local.y <= size.y - inset
+    }
+
     pub fn shadow_coverage(shadow: Shadow, position: Vec2f) -> f32 {
         let mut coverage = 0.0;
         if shadow.blur_radius == 0.0 {
@@ -200,7 +223,14 @@ pub mod shadow {
         shadow: Shadow,
     ) -> ShadowVertexData {
         // Hydra patch: through the element transform.
-        let vertex = element_vertex(vertex_id, shadow_geometry(shadow), shadow.element_transform);
+        // Hydra patch: only the part inside its clip and the pass's redrawn rectangle
+        // (`visible_quad_bounds`): a software rasterizer walks a primitive's whole area.
+        let drawn = visible_quad_bounds(
+            shadow_geometry(shadow),
+            shadow.content_mask.bounds,
+            shadow.element_transform,
+        );
+        let vertex = element_vertex(vertex_id, drawn, shadow.element_transform);
         ShadowVertexData {
             position: vertex.clip_position,
             paint: prepare_paint(shadow_paint(shadow)),
@@ -256,6 +286,9 @@ pub mod shadow {
             return transparent();
         }
         let shadow = get!(SHADOWS)[input.shadow_id as usize];
+        if inside_element_hole(shadow, input.local_position) {
+            return transparent();
+        }
         let color = paint_color(
             shadow_paint(shadow),
             input.local_position,
@@ -347,6 +380,9 @@ pub mod shadow {
             return transparent();
         }
         let shadow = get!(SHADOWS)[input.shadow_id as usize];
+        if inside_element_hole(shadow, input.local_position) {
+            return transparent();
+        }
         let coverage = smoothed_shadow_coverage(
             shadow,
             input.local_position,
