@@ -6,9 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(feature = "offscreen-renderer")]
 /// How long a readback waits for the GPU before it gives up, in milliseconds.
+#[cfg(feature = "offscreen-renderer")]
 const READBACK_TIMEOUT_MS: u64 = 250;
+#[cfg(feature = "offscreen-renderer")]
 const READBACK_TIMEOUT: Duration = Duration::from_millis(READBACK_TIMEOUT_MS);
 
 #[cfg(feature = "offscreen-renderer")]

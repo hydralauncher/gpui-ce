@@ -79,6 +79,15 @@ const MIN_OCCLUSION_TILE: i32 = 32;
 /// Earlier moved items `shift_damage` compares a moved item with for a changed stacking
 /// order before it just redraws the item.
 const MAX_ORDER_CHECKS: usize = 256;
+/// Pixels an outer shadow's hole keeps clear of its element's rounded corners (the shader's
+/// `ELEMENT_HOLE_EDGE_MARGIN`: the shadow's coverage is zero inside).
+const ELEMENT_HOLE_EDGE_MARGIN: f32 = 1.5;
+/// Pixels the inside of a quad or picture keeps clear of its rounded corners and borders, past
+/// their antialiased edge.
+const EDGE_CLEARANCE: f32 = 1.0;
+/// The same for where a quad paints only its plain fill: the shader's `plain_fill_rect` margin
+/// (`PIXEL_ANTIALIAS_RADIUS` plus `PLAIN_FILL_EDGE_MARGIN`).
+const PLAIN_FILL_CLEARANCE: f32 = 1.5;
 
 /// What a frame has to draw.
 #[derive(Clone, Debug)]
@@ -864,10 +873,12 @@ pub(crate) fn quad_cuts(
             let r = &quad.corner_radii;
             let w = &quad.border_widths;
             let reach = 1.0 + quad.corner_smoothing;
-            let top = (r.top_left.0.max(r.top_right.0) * reach).max(w.top.0) + 1.0;
-            let bottom = (r.bottom_left.0.max(r.bottom_right.0) * reach).max(w.bottom.0) + 1.0;
-            let left = (r.top_left.0.max(r.bottom_left.0) * reach).max(w.left.0) + 1.0;
-            let right = (r.top_right.0.max(r.bottom_right.0) * reach).max(w.right.0) + 1.0;
+            let top = (r.top_left.0.max(r.top_right.0) * reach).max(w.top.0) + EDGE_CLEARANCE;
+            let bottom =
+                (r.bottom_left.0.max(r.bottom_right.0) * reach).max(w.bottom.0) + EDGE_CLEARANCE;
+            let left = (r.top_left.0.max(r.bottom_left.0) * reach).max(w.left.0) + EDGE_CLEARANCE;
+            let right =
+                (r.top_right.0.max(r.bottom_right.0) * reach).max(w.right.0) + EDGE_CLEARANCE;
             let b = Area::from_bounds(quad.bounds);
             let interior =
                 Area::new(b.x0 + left, b.y0 + top, b.x1 - right, b.y1 - bottom).intersect(area);
@@ -969,7 +980,7 @@ fn picture_occluders(
                         .max(r.bottom_left.0)
                         .max(r.bottom_right.0)
                         * (1.0 + sprite.corner_smoothing)
-                        + 1.0;
+                        + EDGE_CLEARANCE;
                     let inside = Area::from_bounds(sprite.bounds)
                         .dilate(-inset)
                         .intersect(Area::from_bounds(sprite.content_mask.bounds));
@@ -1001,10 +1012,11 @@ fn solid_interior(quad: &gpui::Quad) -> Option<Area> {
         return None;
     }
     let reach = 1.0 + quad.corner_smoothing;
-    let top = (r.top_left.0.max(r.top_right.0) * reach).max(w.top.0) + 1.5;
-    let bottom = (r.bottom_left.0.max(r.bottom_right.0) * reach).max(w.bottom.0) + 1.5;
-    let left = (r.top_left.0.max(r.bottom_left.0) * reach).max(w.left.0) + 1.5;
-    let right = (r.top_right.0.max(r.bottom_right.0) * reach).max(w.right.0) + 1.5;
+    let top = (r.top_left.0.max(r.top_right.0) * reach).max(w.top.0) + PLAIN_FILL_CLEARANCE;
+    let bottom =
+        (r.bottom_left.0.max(r.bottom_right.0) * reach).max(w.bottom.0) + PLAIN_FILL_CLEARANCE;
+    let left = (r.top_left.0.max(r.bottom_left.0) * reach).max(w.left.0) + PLAIN_FILL_CLEARANCE;
+    let right = (r.top_right.0.max(r.bottom_right.0) * reach).max(w.right.0) + PLAIN_FILL_CLEARANCE;
     let b = Area::from_bounds(quad.bounds);
     let inner = Area::new(b.x0 + left, b.y0 + top, b.x1 - right, b.y1 - bottom)
         .intersect(Area::from_bounds(quad.content_mask.bounds));
@@ -1213,7 +1225,7 @@ pub(crate) fn shadow_cuts(
             .max(r.top_right.0)
             .max(r.bottom_right.0)
             .max(r.bottom_left.0);
-        let inset = radius * (1.0 + shadow.corner_smoothing) + 1.5;
+        let inset = radius * (1.0 + shadow.corner_smoothing) + ELEMENT_HOLE_EDGE_MARGIN;
         let e = Area::from_bounds(shadow.element_bounds);
         let hole =
             Area::new(e.x0 + inset, e.y0 + inset, e.x1 - inset, e.y1 - inset).intersect(area);
@@ -2136,7 +2148,8 @@ impl DamageTracker {
                             .max(r.top_right.0)
                             .max(r.bottom_right.0)
                             .max(r.bottom_left.0);
-                        let inset = radius * (1.0 + shadow.corner_smoothing) + 1.5;
+                        let inset =
+                            radius * (1.0 + shadow.corner_smoothing) + ELEMENT_HOLE_EDGE_MARGIN;
                         let e = Area::from_bounds(shadow.element_bounds);
                         let hole =
                             Area::new(e.x0 + inset, e.y0 + inset, e.x1 - inset, e.y1 - inset)
@@ -2505,13 +2518,13 @@ fn fill_inside(quad: &gpui::Quad) -> Option<Area> {
         return (!inside.is_empty()).then_some(inside);
     }
     let reach = 1.0 + quad.corner_smoothing;
-    let top = (r.top_left.0.max(r.top_right.0) * reach).max(w.top.0) + 1.0;
-    let bottom = (r.bottom_left.0.max(r.bottom_right.0) * reach).max(w.bottom.0) + 1.0;
-    let left = (r.top_left.0.max(r.bottom_left.0) * reach).max(w.left.0) + 1.0;
-    let right = (r.top_right.0.max(r.bottom_right.0) * reach).max(w.right.0) + 1.0;
+    let top = (r.top_left.0.max(r.top_right.0) * reach).max(w.top.0) + EDGE_CLEARANCE;
+    let bottom = (r.bottom_left.0.max(r.bottom_right.0) * reach).max(w.bottom.0) + EDGE_CLEARANCE;
+    let left = (r.top_left.0.max(r.bottom_left.0) * reach).max(w.left.0) + EDGE_CLEARANCE;
+    let right = (r.top_right.0.max(r.bottom_right.0) * reach).max(w.right.0) + EDGE_CLEARANCE;
     let b = Area::from_bounds(quad.bounds);
     let inside = Area::new(b.x0 + left, b.y0 + top, b.x1 - right, b.y1 - bottom)
-        .intersect(Area::from_bounds(quad.content_mask.bounds).dilate(-1.0));
+        .intersect(Area::from_bounds(quad.content_mask.bounds).dilate(-EDGE_CLEARANCE));
     (!inside.is_empty()).then_some(inside)
 }
 

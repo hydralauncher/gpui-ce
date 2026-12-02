@@ -23,6 +23,9 @@ pub mod quad {
     storage!(group(1), binding(0), QUADS: RuntimeArray<Quad>);
 
     pub const DEFINITELY_OUTSIDE_INNER_BORDER: f32 = -1.0;
+    /// Hydra patch: pixels `plain_fill_rect` stays clear of a quad's borders and corners,
+    /// past their antialiased edge.
+    pub const PLAIN_FILL_EDGE_MARGIN: f32 = 1.0;
 
     #[derive(Clone, Copy, Wgsl)]
     pub struct QuadGeometry {
@@ -559,7 +562,7 @@ pub mod quad {
                 max(radii.top_left, radii.top_right),
                 max(radii.bottom_right, radii.bottom_left),
             );
-            inset = max(border, radius) + PIXEL_ANTIALIAS_RADIUS + 1.0;
+            inset = max(border, radius) + PIXEL_ANTIALIAS_RADIUS + PLAIN_FILL_EDGE_MARGIN;
         }
         let start = quad.bounds.origin + vec2f(inset, inset);
         let end = quad.bounds.origin + quad.bounds.size - vec2f(inset, inset);

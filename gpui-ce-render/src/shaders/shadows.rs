@@ -21,6 +21,9 @@ pub mod shadow {
     storage!(group(1), binding(0), SHADOWS: RuntimeArray<Shadow>);
 
     pub const SHADOW_INTEGRATION_SAMPLE_COUNT: i32 = 4;
+    /// Hydra patch: pixels `inside_element_hole` keeps clear of the element's rounded corners,
+    /// for its antialiased edge (the damage tracker's shadow holes use the same margin).
+    pub const ELEMENT_HOLE_EDGE_MARGIN: f32 = 1.5;
 
     pub fn shadow_geometry(shadow: Shadow) -> Bounds {
         if is_enabled(shadow.inset) {
@@ -111,7 +114,7 @@ pub mod shadow {
             max(radii.bottom_right, radii.bottom_left),
         );
         // clear of the corners (smoothing reaches past the radius) and the antialiased edge
-        let inset = radius * (1.0 + shadow.corner_smoothing) + 1.5;
+        let inset = radius * (1.0 + shadow.corner_smoothing) + ELEMENT_HOLE_EDGE_MARGIN;
         let local = position - shadow.element_bounds.origin;
         let size = shadow.element_bounds.size;
         local.x >= inset

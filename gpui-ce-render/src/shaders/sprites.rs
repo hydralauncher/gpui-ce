@@ -211,6 +211,10 @@ pub mod polychrome_sprite {
         pub element_transform: TransformationMatrix,
     }
     storage!(group(1), binding(0), POLYCHROME_SPRITES: RuntimeArray<PolychromeSprite>);
+
+    /// Hydra patch: pixels `plain_picture_rect` stays clear of a picture's rounded corners,
+    /// past their antialiased edge.
+    pub const PLAIN_PICTURE_EDGE_MARGIN: f32 = 1.0;
     texture!(group(1), binding(1), POLYCHROME_TEXTURE: Texture2D<f32>);
     sampler!(group(1), binding(2), POLYCHROME_SAMPLER: Sampler);
 
@@ -293,7 +297,7 @@ pub mod polychrome_sprite {
                 max(radii.top_left, radii.top_right),
                 max(radii.bottom_right, radii.bottom_left),
             ) + PIXEL_ANTIALIAS_RADIUS
-                + 1.0;
+                + PLAIN_PICTURE_EDGE_MARGIN;
         }
         let start = sprite.bounds.origin + vec2f(inset, inset);
         let end = sprite.bounds.origin + sprite.bounds.size - vec2f(inset, inset);
