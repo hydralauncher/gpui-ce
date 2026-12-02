@@ -596,8 +596,14 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
     is outside the rectangle. Its children draw unscissored into its target;
   - a backdrop filter whose input (its box plus the blur's reach) touches the
     damage adds that input, so what it reads is drawn again in order. One
-    that touches nothing redrawn is skipped. A group holding a backdrop
-    filter redraws the whole window when damaged;
+    that touches nothing redrawn is skipped. Since 2026-12-02 the inputs are
+    checked against the merged rectangles too (a merge can reach into an
+    input), until no input is left half drawn. A group holding a backdrop
+    filter redraws the whole window when damaged anywhere it draws or its
+    filter reads (until 2026-12-02 only where it draws);
+  - an inset shadow is hashed over its element, where the shader draws it
+    (until 2026-12-02 over its spread box, which a large inset spread or
+    offset keeps away from the element's edges);
   - surfaces (video) are damaged every frame;
   - a sprite drawing an atlas tile removed since the last frame is damaged
     (a removed tile's id can come back for other pixels); clearing the atlas
@@ -627,7 +633,9 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
     ones never match; a vector path by its vertices from its box's top, since
     2026-12-01: until then every path in a scrolled region was drawn again
     where it was and where it had been); a clip that fades turns the shift
-    off. A backdrop filter over the
+    off. A moved primitive now drawn after an overlapping one it was drawn
+    before is drawn again (since 2026-12-02: the shifted pixels kept the old
+    stacking). A backdrop filter over the
     region doesn't (it did until 2026-12-01): it moves with the content when
     all it reads lies in the shifted pixels (the blurred pixels moved too),
     and is otherwise drawn again where it is and where its old pixels went,

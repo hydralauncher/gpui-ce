@@ -66,6 +66,19 @@ fn software_clustering() -> (usize, f64) {
 const FULL_SHARE: f64 = 0.8;
 /// Primitives that must have moved by the same distance before a region counts as scrolled.
 const SHIFT_MIN_MATCHES: u32 = 8;
+/// Pixels a scrolled region must be taller than the scroll distance (what a shift keeps).
+const SHIFT_MIN_KEPT: f32 = 16.0;
+/// Rounds of adding the inputs of backdrop filters a redraw reaches (each can reach another
+/// one's input); a frame still growing after them is drawn whole.
+const BACKDROP_ROUNDS: usize = 8;
+/// Past this many boxes, `cluster` first reduces them to the tile runs they touch.
+const CLUSTER_TILE_RUNS_ABOVE: usize = 400;
+/// Default and smallest side of the tiles `occlusion_pieces` looks for occluders in.
+const OCCLUSION_TILE: i32 = 192;
+const MIN_OCCLUSION_TILE: i32 = 32;
+/// Earlier moved items `shift_damage` compares a moved item with for a changed stacking
+/// order before it just redraws the item.
+const MAX_ORDER_CHECKS: usize = 256;
 
 /// What a frame has to draw.
 #[derive(Clone, Debug)]
@@ -122,6 +135,14 @@ pub(crate) struct Area {
 }
 
 impl Area {
+    /// Nothing (what a union starts from).
+    const EMPTY: Self = Self {
+        x0: 0.0,
+        y0: 0.0,
+        x1: 0.0,
+        y1: 0.0,
+    };
+
     fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Self {
         Self { x0, y0, x1, y1 }
     }
@@ -511,8 +532,8 @@ fn occlusion_tile() -> i32 {
         std::env::var("GPUI_OCCLUSION_TILE")
             .ok()
             .and_then(|v| v.parse().ok())
-            .filter(|v: &i32| *v >= 32)
-            .unwrap_or(192)
+            .filter(|v: &i32| *v >= MIN_OCCLUSION_TILE)
+            .unwrap_or(OCCLUSION_TILE)
     })
 }
 
@@ -1330,9 +1351,9 @@ impl Item {
 
 struct OpenGroup {
     hash: Hash,
-    /// A backdrop filter inside reads the layers under the group (a snapshot), which partial
-    /// redraws don't keep in draw order.
-    reads_backdrop: bool,
+    /// What the backdrop filters inside read of the layers under the group (a snapshot),
+    /// which partial redraws don't keep in draw order. Empty when none reads any.
+    backdrop_reads: Area,
 }
 
 /// One frame's damage bookkeeping, per window.
@@ -1513,20 +1534,50 @@ impl DamageTracker {
             None => dirty,
         };
 
+        // On a software renderer a pass costs as much as tens of thousands of pixels (every
+        // draw call of the scene again), so rectangles merge much sooner there.
+        let (max, pass_cost) = if software {
+            software_clustering()
+        } else {
+            (MAX_RECTS, PASS_COST)
+        };
         // A backdrop filter whose input changed is drawn again over everything it reads, so
-        // what it reads is this frame's, in draw order. That can reach another one's input.
-        for _ in 0..8 {
-            let before = areas.len();
-            for (_, input) in &self.backdrops {
-                if areas.iter().any(|area| area.intersects(input))
-                    && !areas.iter().any(|area| area.contains(input))
-                {
-                    areas.push(*input);
-                }
-            }
-            if areas.len() == before {
+        // what it reads is this frame's, in draw order. That can reach another one's input,
+        // and so can the boxes merging the redraw rectangles adds: the inputs are checked
+        // against the merged rectangles until none is left half drawn.
+        let clip_and_cluster = |areas: Vec<Area>| {
+            cluster(
+                areas
+                    .into_iter()
+                    .map(|area| area.intersect(window))
+                    .filter(|area| !area.is_empty())
+                    .collect(),
+                max,
+                pass_cost,
+            )
+        };
+        let mut areas = clip_and_cluster(areas);
+        let mut settled = false;
+        for _ in 0..BACKDROP_ROUNDS {
+            let missing: Vec<Area> = self
+                .backdrops
+                .iter()
+                .map(|(_, input)| input.intersect(window))
+                .filter(|input| {
+                    areas.iter().any(|area| area.intersects(input))
+                        && !areas.iter().any(|area| area.contains(input))
+                })
+                .collect();
+            if missing.is_empty() {
+                settled = true;
                 break;
             }
+            areas.extend(missing);
+            areas = clip_and_cluster(areas);
+        }
+        if !settled {
+            self.full_reason = "backdrop inputs keep growing";
+            return Damage::Full;
         }
         if self
             .groups_reading_backdrop
@@ -1536,23 +1587,6 @@ impl DamageTracker {
             self.full_reason = "group reading a backdrop";
             return Damage::Full;
         }
-
-        // On a software renderer a pass costs as much as tens of thousands of pixels (every
-        // draw call of the scene again), so rectangles merge much sooner there.
-        let (max, pass_cost) = if software {
-            software_clustering()
-        } else {
-            (MAX_RECTS, PASS_COST)
-        };
-        let areas = cluster(
-            areas
-                .into_iter()
-                .map(|area| area.intersect(window))
-                .filter(|area| !area.is_empty())
-                .collect(),
-            max,
-            pass_cost,
-        );
         let rects: SmallVec<[RECT; MAX_RECTS]> = areas
             .iter()
             .filter_map(|area| area.to_rect(self.width, self.height))
@@ -1740,7 +1774,9 @@ impl DamageTracker {
         )
         .intersect(window)
         .inner_pixels();
-        if region.x1 - region.x0 < TILE as f32 || region.y1 - region.y0 <= dy.abs() as f32 + 16.0 {
+        if region.x1 - region.x0 < TILE as f32
+            || region.y1 - region.y0 <= dy.abs() as f32 + SHIFT_MIN_KEPT
+        {
             self.shift_miss
                 .set("no scroll: region too small for the distance");
             return None;
@@ -1870,6 +1906,9 @@ impl DamageTracker {
                 .push(index);
         }
         let mut used = vec![false; self.previous_items.len()];
+        // the moved items matched so far, in draw order: (index last frame, area)
+        let mut moved: Vec<(usize, Area)> = Vec::new();
+        let mut latest_old = 0usize;
 
         for item in &self.items {
             if !item.area.intersects(&region) {
@@ -1900,6 +1939,29 @@ impl DamageTracker {
                     });
                 if let Some(found) = found {
                     used[found] = true;
+                    // Drawn after an overlapping item it was drawn before last frame: the
+                    // shifted pixels stack them the old way, so draw it again (with what
+                    // it overlaps, in this frame's order).
+                    let mut reordered = false;
+                    if found < latest_old {
+                        let mut checks = 0;
+                        for (old, area) in moved.iter().rev() {
+                            if *old <= found {
+                                continue;
+                            }
+                            checks += 1;
+                            if checks > MAX_ORDER_CHECKS || area.intersects(&item.area) {
+                                reordered = true;
+                                break;
+                            }
+                        }
+                    }
+                    latest_old = latest_old.max(found);
+                    moved.push((found, item.area));
+                    if !reordered {
+                        continue;
+                    }
+                    push_painted(&mut areas, item.area.intersect(region), None);
                     continue;
                 }
             }
@@ -1959,7 +2021,7 @@ impl DamageTracker {
                     }
                     self.stack.push(OpenGroup {
                         hash,
-                        reads_backdrop: false,
+                        backdrop_reads: Area::EMPTY,
                     });
                 }
                 RenderCommand::EndFilter {
@@ -1971,13 +2033,16 @@ impl DamageTracker {
                         continue;
                     };
                     let output = group_output(&scene.filter_boundaries[*boundary_index]);
-                    if group.reads_backdrop {
-                        self.groups_reading_backdrop.push(output);
+                    if !group.backdrop_reads.is_empty() {
+                        // a change anywhere it reads or draws
+                        self.groups_reading_backdrop
+                            .push(output.union(group.backdrop_reads));
                     }
                     match self.stack.last_mut() {
                         Some(parent) => {
                             parent.hash = parent.hash.u64(group.hash.0);
-                            parent.reads_backdrop |= group.reads_backdrop;
+                            parent.backdrop_reads =
+                                parent.backdrop_reads.union(group.backdrop_reads);
                         }
                         None => {
                             self.paint(group.hash, output);
@@ -1999,10 +2064,16 @@ impl DamageTracker {
             PrimitiveBatch::Shadows { range, .. } => {
                 type T = gpui::Shadow;
                 for shadow in &scene.shadows[range.clone()] {
-                    let area = Area::from_bounds(shadow.bounds)
-                        .dilate(
+                    // where the shader draws it (`shadow_geometry`): an inset one across its
+                    // element, whatever its spread and offset
+                    let painted = if shadow.inset.is_enabled() {
+                        Area::from_bounds(shadow.element_bounds).dilate(EDGE_SLACK)
+                    } else {
+                        Area::from_bounds(shadow.bounds).dilate(
                             GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * shadow.blur_radius.0 + EDGE_SLACK,
                         )
+                    };
+                    let area = painted
                         .intersect(Area::from_bounds(shadow.content_mask.bounds))
                         .transformed(&shadow.element_transform);
                     let bytes = bytes_of(shadow);
@@ -2254,7 +2325,12 @@ impl DamageTracker {
                         .f32(filter.opacity);
                     if !skip_backdrops {
                         match self.stack.last_mut() {
-                            Some(group) => group.reads_backdrop = true,
+                            Some(group) => {
+                                group.backdrop_reads = group
+                                    .backdrop_reads
+                                    .union(backdrop_input(filter))
+                                    .union(output)
+                            }
                             None => self.backdrops.push((output, backdrop_input(filter))),
                         }
                     }
@@ -2413,7 +2489,7 @@ fn fill_inside(quad: &gpui::Quad) -> Option<Area> {
 fn cluster(areas: Vec<Area>, max: usize, pass_cost: f64) -> Vec<Area> {
     // many boxes (a scroll past a long list): their tiles' runs along each row first, so the
     // merging below stays cheap
-    let mut sorted = if areas.len() > 400 {
+    let mut sorted = if areas.len() > CLUSTER_TILE_RUNS_ABOVE {
         tile_runs(&areas)
     } else {
         areas
