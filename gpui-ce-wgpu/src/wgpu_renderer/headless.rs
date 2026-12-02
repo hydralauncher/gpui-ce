@@ -247,7 +247,8 @@ impl WgpuHeadlessRenderer {
 impl WgpuHeadlessRenderer {
     pub fn new_transparent() -> anyhow::Result<Self> {
         let mut renderer = Self::new()?;
-        renderer.renderer.target.set_transparent(true);
+        // (rebuilds the pipelines too: they blend for the target's alpha mode)
+        renderer.renderer.update_transparency(true);
         Ok(renderer)
     }
 

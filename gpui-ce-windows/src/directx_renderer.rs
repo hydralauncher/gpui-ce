@@ -1268,8 +1268,9 @@ impl DirectXRenderer {
             Damage::Full
         };
         let frame = match damage {
-            // the canvas holds, but the overlays drawn over it changed
-            Damage::None if !overlays.is_empty() && overlay_changed => Some(Frame {
+            // the canvas holds, but the overlays drawn over it changed (or all went away:
+            // their old pixels are copied over from the canvas)
+            Damage::None if overlay_changed => Some(Frame {
                 rects: SmallVec::new(),
                 shift: None,
             }),
@@ -1741,6 +1742,7 @@ impl DirectXRenderer {
                             start = i + 1;
                             if let Some(copies) = copies
                                 && !paints_nothing(&scene.quads[i])
+                                && !overlays.contains(&i)
                             {
                                 runs.push(copies.clone());
                             }

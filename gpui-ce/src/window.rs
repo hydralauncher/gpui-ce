@@ -4793,6 +4793,11 @@ impl Window {
             callback(self, cx);
         }
         if !(self.invalidator.is_dirty() || force) {
+            // a scene drawn and not presented yet (the first one, drawn as the window opened;
+            // one a touch drew) still goes to the renderer
+            if self.needs_present.get() {
+                self.present();
+            }
             return;
         }
         if force {

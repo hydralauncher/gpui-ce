@@ -797,6 +797,29 @@ pub(crate) enum QuadCut {
 /// Hydra patch: the quads of `scene` (by index) that opaque boxes drawn after them hide in part of
 /// `target`, with what still shows. A software renderer (WARP) shades every layer of every pixel,
 /// and a page's background under its cards and panels was most of a scrolled strip's layers.
+/// What each backdrop filter reads, by draw order: a primitive is only cut where a later opaque
+/// one covers it if no backdrop filter drawn between the two reads there (it would read the
+/// cleared canvas instead of the cut primitive).
+fn backdrop_reads(scene: &Scene) -> Vec<(gpui::DrawOrder, Area)> {
+    scene
+        .backdrop_filters
+        .iter()
+        .map(|filter| (filter.order, backdrop_input(filter)))
+        .collect()
+}
+
+/// Whether a backdrop filter drawn after `below` and before `above` reads any of `hole`.
+fn read_between(
+    reads: &[(gpui::DrawOrder, Area)],
+    below: gpui::DrawOrder,
+    above: gpui::DrawOrder,
+    hole: &Area,
+) -> bool {
+    reads
+        .iter()
+        .any(|(order, input)| *order > below && *order < above && input.intersects(hole))
+}
+
 /// Only upright, unfaded quads covering a fair area, outside isolated groups (the caller asks for
 /// them only there), and only when at least a fifth of them is hidden.
 pub(crate) fn quad_cuts(
@@ -810,6 +833,7 @@ pub(crate) fn quad_cuts(
     let mut occluders = occluders(scene, target);
     occluders.extend(picture_occluders(scene, target, opaque_picture));
     occluders.sort_by(|a, b| b.0.cmp(&a.0));
+    let reads = backdrop_reads(scene);
     let mut cuts = Vec::new();
     for (index, quad) in scene.quads.iter().enumerate() {
         if quad.order < hidden_below
@@ -828,8 +852,11 @@ pub(crate) fn quad_cuts(
         let mut holes: SmallVec<[Area; 16]> = occluders
             .iter()
             .take_while(|(order, _)| *order > quad.order)
-            .map(|(_, inside)| inside.intersect(area))
-            .filter(|hole| !hole.is_empty())
+            .map(|(order, inside)| (*order, inside.intersect(area)))
+            .filter(|(order, hole)| {
+                !hole.is_empty() && !read_between(&reads, quad.order, *order, hole)
+            })
+            .map(|(_, hole)| hole)
             .collect();
         // a border around a transparent fill (a divider line on one side of a box) paints
         // nothing inside its borders and rounded corners
@@ -1147,6 +1174,7 @@ pub(crate) fn shadow_cuts(
     let mut occluders = occluders(scene, target);
     occluders.extend(picture_occluders(scene, target, opaque_picture));
     occluders.sort_by(|a, b| b.0.cmp(&a.0));
+    let reads = backdrop_reads(scene);
     let mut cuts = Vec::new();
     for (index, shadow) in scene.shadows.iter().enumerate() {
         if shadow.element_transform != TransformationMatrix::unit()
@@ -1170,8 +1198,11 @@ pub(crate) fn shadow_cuts(
         let mut holes: SmallVec<[Area; 16]> = occluders
             .iter()
             .take_while(|(order, _)| *order > shadow.order)
-            .map(|(_, inside)| inside.intersect(area))
-            .filter(|hole| !hole.is_empty())
+            .map(|(order, inside)| (*order, inside.intersect(area)))
+            .filter(|(order, hole)| {
+                !hole.is_empty() && !read_between(&reads, shadow.order, *order, hole)
+            })
+            .map(|(_, hole)| hole)
             .collect();
         // its own element, clear of the corners and the antialiased edge: the shadow's
         // coverage is zero there
