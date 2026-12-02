@@ -511,6 +511,12 @@ impl WindowsPlatform {
     }
 }
 
+/// Hydra patch: redraws a second on WARP, at most (`GPUI_SOFTWARE_FPS`, measuring, sets another).
+const SOFTWARE_FPS: f32 = 30.0;
+/// The share of the period the redraw interval takes: a little under it, so the display's vsync
+/// that ends it still counts.
+const SOFTWARE_PERIOD_SHARE: f32 = 0.96;
+
 /// Hydra patch: the shortest time between redraws on WARP: 30 a second (a little under the
 /// period, so a 60 Hz display's second vsync still counts). `GPUI_SOFTWARE_FPS` (measuring)
 /// sets another rate.
@@ -521,9 +527,8 @@ fn software_frame_interval() -> std::time::Duration {
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .filter(|fps| *fps >= 1.0)
-            .unwrap_or(30.0);
-        // a little under the period, so the display's vsync that ends it still counts
-        std::time::Duration::from_secs_f32(0.96 / fps)
+            .unwrap_or(SOFTWARE_FPS);
+        std::time::Duration::from_secs_f32(SOFTWARE_PERIOD_SHARE / fps)
     })
 }
 

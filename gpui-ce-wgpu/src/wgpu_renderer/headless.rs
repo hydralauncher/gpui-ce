@@ -7,7 +7,9 @@ use std::{
 };
 
 #[cfg(feature = "offscreen-renderer")]
-const READBACK_TIMEOUT: Duration = Duration::from_millis(250);
+/// How long a readback waits for the GPU before it gives up, in milliseconds.
+const READBACK_TIMEOUT_MS: u64 = 250;
+const READBACK_TIMEOUT: Duration = Duration::from_millis(READBACK_TIMEOUT_MS);
 
 #[cfg(feature = "offscreen-renderer")]
 struct PendingReadback {

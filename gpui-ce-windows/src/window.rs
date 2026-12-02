@@ -31,6 +31,9 @@ use crate::direct_manipulation::DirectManipulationHandler;
 use crate::*;
 use gpui::*;
 
+/// Hydra patch: the longest a new window stays cloaked waiting for its first frame, in seconds.
+const FIRST_PAINT_CLOAK_SECS: u64 = 3;
+
 pub(crate) struct WindowsWindow(pub Rc<WindowsWindowInner>);
 
 impl std::ops::Deref for WindowsWindow {
@@ -588,7 +591,7 @@ impl WindowsWindow {
         if params.show && first_paint_cloak() {
             set_window_cloaked(hwnd, true);
             this.state.cloaked_until.set(Some(
-                std::time::Instant::now() + std::time::Duration::from_secs(3),
+                std::time::Instant::now() + std::time::Duration::from_secs(FIRST_PAINT_CLOAK_SECS),
             ));
         }
         if params.show && params.keep_given_bounds {
