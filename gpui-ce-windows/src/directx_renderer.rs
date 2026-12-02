@@ -447,7 +447,7 @@ pub(crate) struct DirectXRendererDevices {
 
 struct DirectXResources {
     // Direct3D rendering objects
-    swap_chain: IDXGISwapChain1,
+    swap_chain: Option<IDXGISwapChain1>,
     // The default rasterizer state, and the same with the scissor test (blur passes).
     rasterizer: ID3D11RasterizerState,
     scissor_rasterizer: ID3D11RasterizerState,
@@ -735,7 +735,7 @@ impl DirectXRenderer {
             let composition = DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), hwnd)
                 .context("Creating DirectComposition")?;
             composition
-                .set_swap_chain(&resources.swap_chain)
+                .set_swap_chain(resources.swap_chain()?)
                 .context("Setting swap chain for DirectComposition")?;
             Some(composition)
         };
@@ -786,6 +786,74 @@ impl DirectXRenderer {
             overlay_hash: 0,
             overlay_rects: SmallVec::new(),
         })
+    }
+
+    pub(crate) fn new_offscreen(directx_devices: &DirectXDevices) -> Result<Self> {
+        let devices = DirectXRendererDevices::new(directx_devices, true)
+            .context("Creating DirectX devices")?;
+        let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
+        let resources = DirectXResources::new_offscreen(&devices, 1, 1)
+            .context("Creating DirectX resources")?;
+        let globals = DirectXGlobalElements::new(&devices.device)
+            .context("Creating DirectX global elements")?;
+        let pipelines = DirectXRenderPipelines::new(&devices.device)
+            .context("Creating DirectX render pipelines")?;
+        let software = is_software_adapter(&devices.adapter);
+        let warp_profile = WarpProfile::new(&devices.device);
+        Ok(DirectXRenderer {
+            hwnd: HWND::default(),
+            atlas,
+            devices: Some(devices),
+            resources: Some(resources),
+            globals,
+            pipelines,
+            direct_composition: None,
+            font_info: Self::get_font_info(),
+            width: 1,
+            height: 1,
+            skip_draws: false,
+            active_render_target: None,
+            path_rasterization_vertices: Vec::new(),
+            path_sprites: Vec::new(),
+            // its owner reads the whole target each frame: drawn whole
+            damage: DamageTracker::new(),
+            damage_enabled: false,
+            software,
+            frame_scissor: RECT::default(),
+            isolated_depth: 0,
+            last_opaque: None,
+            presented: std::collections::VecDeque::new(),
+            stats: None,
+            warp_profile,
+            startup: None,
+            ever_presented: false,
+            overlay_composite: false,
+            overlay_marked: false,
+            overlay_hash: 0,
+            overlay_rects: SmallVec::new(),
+        })
+    }
+
+    pub(crate) fn draw_offscreen(&mut self, scene: &Scene) -> Result<()> {
+        let device = &self.devices.as_ref().context("devices missing")?.device;
+        unsafe { device.GetDeviceRemovedReason() }.context("The device was removed")?;
+        // drawn whole into the canvas, then copied into the target its owner reads
+        self.render_frame(
+            scene,
+            WindowBackgroundAppearance::Transparent,
+            None,
+            &[],
+            &[],
+        )
+    }
+
+    pub(crate) fn offscreen_target(&self) -> Option<ID3D11Texture2D> {
+        self.resources.as_ref()?.render_target.clone()
+    }
+
+    pub(crate) fn offscreen_device(&self) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+        let devices = self.devices.as_ref()?;
+        Some((devices.device.clone(), devices.device_context.clone()))
     }
 
     pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -890,11 +958,16 @@ impl DirectXRenderer {
     /// composes only that; `None` presents the whole buffer.
     #[inline]
     fn present(&mut self, dirty: Option<&[RECT]>) -> Result<()> {
-        let swap_chain = &self
+        // an offscreen renderer has no swap chain: its owner reads the render target
+        let Some(swap_chain) = self
             .resources
             .as_ref()
             .expect("resources missing")
-            .swap_chain;
+            .swap_chain
+            .as_ref()
+        else {
+            return Ok(());
+        };
         let result = unsafe {
             match dirty {
                 Some(rects) if !rects.is_empty() => {
@@ -1057,6 +1130,10 @@ impl DirectXRenderer {
     }
 
     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+        anyhow::ensure!(
+            !self.hwnd.is_invalid(),
+            "an offscreen renderer is rebuilt by its owner"
+        );
         let disable_direct_composition = self.direct_composition.is_none();
 
         unsafe {
@@ -1102,7 +1179,7 @@ impl DirectXRenderer {
         } else {
             let composition =
                 DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), self.hwnd)?;
-            composition.set_swap_chain(&resources.swap_chain)?;
+            composition.set_swap_chain(resources.swap_chain()?)?;
             Some(composition)
         };
 
@@ -2154,17 +2231,18 @@ impl DirectXRenderer {
         // The app might have moved to a monitor that's attached to a different graphics device.
         // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
         // But here we just return the error, because we are handling device lost scenarios elsewhere.
-        unsafe {
-            resources
-                .swap_chain
-                .ResizeBuffers(
-                    BUFFER_COUNT as u32,
-                    width,
-                    height,
-                    RENDER_TARGET_FORMAT,
-                    DXGI_SWAP_CHAIN_FLAG(0),
-                )
-                .context("Failed to resize swap chain")?;
+        if let Some(swap_chain) = resources.swap_chain.as_ref() {
+            unsafe {
+                swap_chain
+                    .ResizeBuffers(
+                        BUFFER_COUNT as u32,
+                        width,
+                        height,
+                        RENDER_TARGET_FORMAT,
+                        DXGI_SWAP_CHAIN_FLAG(0),
+                    )
+                    .context("Failed to resize swap chain")?;
+            }
         }
 
         resources.recreate_resources(devices, width, height)?;
@@ -2992,8 +3070,25 @@ impl DirectXResources {
             )?
         };
 
+        Self::with_swap_chain(devices, Some(swap_chain), width, height)
+    }
+
+    fn new_offscreen(devices: &DirectXRendererDevices, width: u32, height: u32) -> Result<Self> {
+        Self::with_swap_chain(devices, None, width, height)
+    }
+
+    fn swap_chain(&self) -> Result<&IDXGISwapChain1> {
+        self.swap_chain.as_ref().context("no swap chain")
+    }
+
+    fn with_swap_chain(
+        devices: &DirectXRendererDevices,
+        swap_chain: Option<IDXGISwapChain1>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
         let (render_target, render_target_view, viewport) =
-            create_resources(devices, &swap_chain, width, height)?;
+            create_resources(devices, swap_chain.as_ref(), width, height)?;
         let (rasterizer, scissor_rasterizer) =
             set_rasterizer_state(&devices.device, &devices.device_context)?;
         Ok(Self {
@@ -3021,7 +3116,7 @@ impl DirectXResources {
         height: u32,
     ) -> Result<()> {
         let (render_target, render_target_view, viewport) =
-            create_resources(devices, &self.swap_chain, width, height)?;
+            create_resources(devices, self.swap_chain.as_ref(), width, height)?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
         // Intermediate textures are size-dependent and recreated lazily if a later scene needs
@@ -3677,7 +3772,7 @@ fn create_swap_chain(
 #[inline]
 fn create_resources(
     devices: &DirectXRendererDevices,
-    swap_chain: &IDXGISwapChain1,
+    swap_chain: Option<&IDXGISwapChain1>,
     width: u32,
     height: u32,
 ) -> Result<(
@@ -3686,19 +3781,49 @@ fn create_resources(
     D3D11_VIEWPORT,
 )> {
     let (render_target, render_target_view) =
-        create_render_target_and_its_view(swap_chain, &devices.device)?;
+        create_render_target_and_its_view(swap_chain, &devices.device, width, height)?;
     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
     Ok((render_target, render_target_view, viewport))
 }
 
 fn create_render_target_and_its_view(
-    swap_chain: &IDXGISwapChain1,
+    swap_chain: Option<&IDXGISwapChain1>,
     device: &ID3D11Device,
+    width: u32,
+    height: u32,
 ) -> Result<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)> {
-    let render_target: ID3D11Texture2D = unsafe { swap_chain.GetBuffer(0) }?;
+    let render_target: ID3D11Texture2D = match swap_chain {
+        Some(swap_chain) => unsafe { swap_chain.GetBuffer(0) }?,
+        None => create_offscreen_target(device, width, height)?,
+    };
     let mut render_target_view = None;
     unsafe { device.CreateRenderTargetView(&render_target, None, Some(&mut render_target_view))? };
     Ok((render_target, render_target_view))
+}
+
+fn create_offscreen_target(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width.max(1),
+        Height: height.max(1),
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: RENDER_TARGET_FORMAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+    texture.context("CreateTexture2D returned no texture")
 }
 
 #[inline]

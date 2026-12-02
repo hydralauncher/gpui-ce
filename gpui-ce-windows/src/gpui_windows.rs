@@ -13,6 +13,7 @@ mod dispatcher;
 mod display;
 mod events;
 mod keyboard;
+mod offscreen;
 mod platform;
 mod system_notifications;
 mod system_settings;
@@ -39,6 +40,7 @@ pub(crate) use vsync::*;
 pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
+pub use offscreen::{DirectXOffscreenRenderer, ReadbackView};
 pub use platform::WindowsPlatform;
 
 pub(crate) use windows::Win32::Foundation::HWND;

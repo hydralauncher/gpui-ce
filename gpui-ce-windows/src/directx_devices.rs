@@ -85,6 +85,26 @@ impl DirectXDevices {
     }
 }
 
+impl DirectXDevices {
+    pub(crate) fn on_adapter(luid: windows::Win32::Foundation::LUID) -> Result<Self> {
+        let debug_layer_available = check_debug_layer_available();
+        let dxgi_factory =
+            get_dxgi_factory(debug_layer_available).context("Creating DXGI factory")?;
+        let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumAdapterByLuid(luid) }
+            .context("Finding the DXGI adapter")?;
+        let mut context: Option<ID3D11DeviceContext> = None;
+        let device = get_device(&adapter, Some(&mut context), None, debug_layer_available)
+            .context("Creating the Direct3D 11 device")?;
+        let device_context = context.context("D3D11CreateDevice returned no device context")?;
+        Ok(Self {
+            adapter,
+            dxgi_factory,
+            device,
+            device_context,
+        })
+    }
+}
+
 #[inline]
 fn check_debug_layer_available() -> bool {
     #[cfg(debug_assertions)]

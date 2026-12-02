@@ -1515,7 +1515,7 @@ impl DamageTracker {
 
         // A scroll: shift the region, then draw what didn't just move.
         let mut shift = None;
-        let mut areas = match self.find_shift(window, skip_backdrops) {
+        let areas = match self.find_shift(window, skip_backdrops) {
             Some((dy, region)) => {
                 let shifted = region
                     .offset_y(-(dy as f32))
