@@ -78,6 +78,16 @@ impl BlurUniforms {
         )
     }
 
+    /// Hydra patch: a downsample or gaussian pass drawn only over `[left, top, right, bottom]`
+    /// of its target (target pixels), with the same output there (`vertex_blur_fullscreen`).
+    pub fn within(mut self, region: [f32; 4]) -> Self {
+        self.content_mask = ShaderBounds {
+            origin: vec2f(region[0], region[1]),
+            size: vec2f(region[2] - region[0], region[3] - region[1]),
+        };
+        self
+    }
+
     pub fn gaussian(axis: BlurAxis, texture_size: [f32; 2], kernel: BlurKernel) -> Self {
         let direction = match axis {
             BlurAxis::Horizontal => vec2f(1.0 / texture_size[0], 0.0),

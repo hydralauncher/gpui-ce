@@ -31,6 +31,7 @@ bench-support = [
 ]
 custom-gpu = ["gpui/custom-gpu"]
 default = []
+offscreen-renderer = ["dep:image"]
 test-support = [
     "gpui/test-support",
     "dep:image",

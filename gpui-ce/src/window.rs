@@ -173,6 +173,25 @@ struct FrameDirtyAccumulator {
     invalidations: u64,
 }
 
+/// Hydra patch: how long after the last wheel event hover listeners keep their state while
+/// content moves under a still pointer (zero, the default: they update every frame).
+static HOVER_DELAY_AFTER_SCROLL_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Hydra patch: hold hover-listener changes that a scroll causes (content moving under a still
+/// pointer) until the wheel has paused for `delay`, as Chromium does. A software renderer
+/// otherwise redraws the old and the new hovered element after every scroll frame.
+pub fn set_hover_delay_after_scroll(delay: Duration) {
+    HOVER_DELAY_AFTER_SCROLL_MS.store(
+        delay.as_millis() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn hover_delay_after_scroll() -> Duration {
+    Duration::from_millis(HOVER_DELAY_AFTER_SCROLL_MS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// `HYDRA_FRAME_STATS=1` (Hydra patch): each drawn frame's draw (render,
 /// layout, prepaint, paint) and present times on the UI thread, summarized on
 /// stderr every two seconds of drawing.
@@ -1936,6 +1955,12 @@ pub struct Window {
     touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
+    /// Hydra patch: when the wheel last scrolled this window (see [`set_hover_delay_after_scroll`]).
+    last_scroll_wheel: Option<std::time::Instant>,
+    /// Hydra patch: the redraw that delivers the hover changes a scroll held back.
+    deferred_hover_redraw: Option<Task<()>>,
+    /// Hydra patch: quads painted now are a composited overlay ([`Window::paint_composited_overlay`]).
+    overlay_hint: bool,
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
@@ -2224,6 +2249,32 @@ fn default_bounds(display_id: Option<DisplayId>, cx: &mut App) -> WindowBounds {
     window_bounds_ctor(Bounds::new(final_origin, base_size))
 }
 
+pub(crate) struct WindowSetup {
+    pub(crate) window_bounds: WindowBounds,
+    pub(crate) background_appearance: WindowBackgroundAppearance,
+    pub(crate) window_decorations: Option<WindowDecorations>,
+    pub(crate) initial_window_title: Option<SharedString>,
+    pub(crate) inactive_frame_interval: Option<Duration>,
+    pub(crate) app_id: Option<String>,
+    pub(crate) is_resizable: bool,
+    pub(crate) is_minimizable: bool,
+}
+
+impl WindowSetup {
+    pub(crate) fn offscreen(bounds: Bounds<Pixels>) -> Self {
+        Self {
+            window_bounds: WindowBounds::Windowed(bounds),
+            background_appearance: WindowBackgroundAppearance::Transparent,
+            window_decorations: None,
+            initial_window_title: None,
+            inactive_frame_interval: None,
+            app_id: None,
+            is_resizable: false,
+            is_minimizable: false,
+        }
+    }
+}
+
 impl Window {
     pub(crate) fn new(
         handle: AnyWindowHandle,
@@ -2265,7 +2316,7 @@ impl Window {
             .and_then(|titlebar| titlebar.title.clone());
 
         let window_bounds = window_bounds.unwrap_or_else(|| default_bounds(display_id, cx));
-        let mut platform_window = cx.platform.open_window(
+        let platform_window = cx.platform.open_window(
             handle,
             WindowParams {
                 bounds: window_bounds.get_bounds(),
@@ -2289,6 +2340,40 @@ impl Window {
                 use_display_p3,
             },
         )?;
+
+        Self::with_platform_window(
+            handle,
+            platform_window,
+            WindowSetup {
+                window_bounds,
+                background_appearance,
+                window_decorations,
+                initial_window_title,
+                inactive_frame_interval,
+                app_id,
+                is_resizable,
+                is_minimizable,
+            },
+            cx,
+        )
+    }
+
+    pub(crate) fn with_platform_window(
+        handle: AnyWindowHandle,
+        mut platform_window: Box<dyn PlatformWindow>,
+        setup: WindowSetup,
+        cx: &mut App,
+    ) -> Result<Self> {
+        let WindowSetup {
+            window_bounds,
+            background_appearance,
+            window_decorations,
+            initial_window_title,
+            inactive_frame_interval,
+            app_id,
+            is_resizable,
+            is_minimizable,
+        } = setup;
 
         let tab_bar_visible = platform_window.tab_bar_visible();
         SystemWindowTabController::init_visible(cx, tab_bar_visible);
@@ -2922,6 +3007,9 @@ impl Window {
             ),
             touch_prediction_enabled: true,
             long_press_timer: None,
+            last_scroll_wheel: None,
+            deferred_hover_redraw: None,
+            overlay_hint: false,
             long_press_capture: None,
             refreshing: false,
             activation_observers: SubscriberSet::new(),
@@ -4699,6 +4787,27 @@ impl Window {
     /// the window presents it to the screen. The returned token must be passed to
     /// [`ArenaClearNeeded::clear`], which frees the element arena for the next frame.
     /// GPUI calls this for every frame that needs one, so most code doesn't call it directly.
+    pub(crate) fn draw_offscreen_frame(&mut self, force: bool, cx: &mut App) {
+        let pending = self.next_frame_callbacks.take();
+        for callback in pending {
+            callback(self, cx);
+        }
+        if !(self.invalidator.is_dirty() || force) {
+            // a scene drawn and not presented yet (the first one, drawn as the window opened;
+            // one a touch drew) still goes to the renderer
+            if self.needs_present.get() {
+                self.present();
+            }
+            return;
+        }
+        if force {
+            self.refresh();
+        }
+        let clear = self.draw(cx);
+        self.present();
+        clear.clear(cx);
+    }
+
     #[profiling::function]
     pub fn draw(&mut self, cx: &mut App) -> ArenaClearNeeded {
         // Hydra patch: this window's authored lengths snap like Chromium's
@@ -4846,7 +4955,25 @@ impl Window {
         self.reset_cursor_style(cx);
         self.refreshing = false;
         self.invalidator.set_phase(DrawPhase::None);
-        self.notify_pointer_observers(PointerChangeCause::Layout, cx);
+        // Hydra patch: while the wheel scrolls, what moves under a still pointer doesn't change
+        // hover listeners until the wheel pauses (as Chromium defers hover after a scroll):
+        // each change redrew the old and the new hovered element one frame after every scroll
+        // frame, which doubled a scroll's cost on a software renderer.
+        let hover_delay = hover_delay_after_scroll();
+        let since_wheel = self.last_scroll_wheel.map(|at| at.elapsed());
+        match since_wheel.filter(|since| !hover_delay.is_zero() && *since < hover_delay) {
+            Some(since) => {
+                let wait = hover_delay - since;
+                self.deferred_hover_redraw = Some(self.spawn(cx, async move |cx| {
+                    cx.background_executor.timer(wait).await;
+                    cx.update(|window, _| window.refresh()).ok();
+                }));
+            }
+            None => {
+                self.deferred_hover_redraw = None;
+                self.notify_pointer_observers(PointerChangeCause::Layout, cx);
+            }
+        }
         // Focus listeners may move focus (e.g. a dock forwarding focus to its active
         // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
         // schedule another frame here to render the new focus state and dispatch the
@@ -5057,7 +5184,9 @@ impl Window {
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector_hitbox(cx);
 
-        if let (Some(start), Some(prepaint), Some(paint)) = (stats_start, stats_prepaint, stats_paint) {
+        if let (Some(start), Some(prepaint), Some(paint)) =
+            (stats_start, stats_prepaint, stats_paint)
+        {
             frame_stats::set_phases([prepaint - start, paint - prepaint, paint.elapsed()]);
         }
 
@@ -6457,9 +6586,7 @@ impl Window {
         // element transforms around this point (like a portal); hand them a
         // window-space clip. `defer_draw_transformed` keeps the transform.
         let content_mask = match self.element_transform_stack.last() {
-            Some(transform) => {
-                content_mask.map(|mask| transform.apply_to_logical_mask(mask))
-            }
+            Some(transform) => content_mask.map(|mask| transform.apply_to_logical_mask(mask)),
             None => content_mask,
         };
         self.push_deferred_draw(element, absolute_offset, priority, content_mask, None);
@@ -6760,6 +6887,18 @@ impl Window {
         }
     }
 
+    /// Hydra patch: paints a translucent overlay fixed over content that moves under it (a fade
+    /// at the top of a scrolled list): the quads `f` paints are marked (`Quad::padding` is `1`).
+    /// A software renderer may then keep them out of its canvas and draw them over each
+    /// presented frame, so a scroll moves the canvas under them instead of redrawing everything
+    /// under them. It does so only while nothing else is drawn above them; otherwise they draw
+    /// in place like any quad. Other renderers draw them in place.
+    pub fn paint_composited_overlay(&mut self, f: impl FnOnce(&mut Self)) {
+        let was = std::mem::replace(&mut self.overlay_hint, true);
+        f(self);
+        self.overlay_hint = was;
+    }
+
     /// Paint one or more quads into the scene for the next frame at the current stacking context.
     /// Quads are colored rectangular regions with an optional background, border, and corner radius.
     /// Use [`PaintQuad::new`] and its builder methods to construct the quad.
@@ -6772,7 +6911,6 @@ impl Window {
     /// Use `Corners::clamp_radii_for_quad_size` if the radii should fit within the bounds.
     pub fn paint_quad(&mut self, quad: PaintQuad) {
         self.invalidator.debug_assert_paint();
-
         let snapped_bounds = self.snap_bounds(quad.bounds);
         let snapped_border_widths = self.snap_border_widths(quad.border_widths);
         let quad = Quad {
@@ -6787,7 +6925,8 @@ impl Window {
             border_dashed_length: quad.border_dashed_length,
             border_dashed_gap: quad.border_dashed_gap,
             corner_smoothing: quad.corner_smoothing.clamp(0.0, 1.0),
-            padding: 0,
+            // Hydra patch: 1 marks a composited overlay (`paint_composited_overlay`)
+            padding: self.overlay_hint as u32,
             element_transform: TransformationMatrix::unit(),
         };
 
@@ -6960,16 +7099,16 @@ impl Window {
             GlyphRenderMode::Grayscale
         };
         // Hydra patch: Chromium's grayscale text, see `set_chromium_grayscale_text`
-        let raster_style =
-            if requested_mode == GlyphRenderMode::Grayscale && self.chromium_grayscale_text {
-                crate::chromium_grayscale_raster_style(crate::hsla_to_rgba(color))
-            } else if requested_mode == GlyphRenderMode::Subpixel && self.chromium_subpixel_preblend
-            {
-                crate::chromium_subpixel_raster_style(crate::hsla_to_rgba(color))
-            } else {
-                self.text_system()
-                    .prepare_raster_style(font_id, glyph_id, color, requested_mode)
-            };
+        let raster_style = if requested_mode == GlyphRenderMode::Grayscale
+            && self.chromium_grayscale_text
+        {
+            crate::chromium_grayscale_raster_style(crate::hsla_to_rgba(color))
+        } else if requested_mode == GlyphRenderMode::Subpixel && self.chromium_subpixel_preblend {
+            crate::chromium_subpixel_raster_style(crate::hsla_to_rgba(color))
+        } else {
+            self.text_system()
+                .prepare_raster_style(font_id, glyph_id, color, requested_mode)
+        };
         let params = RenderGlyphParams {
             font_id,
             glyph_id,
@@ -8762,6 +8901,9 @@ impl Window {
     }
 
     fn dispatch_mouse_event(&mut self, event: &dyn Any, cx: &mut App) {
+        if event.is::<crate::ScrollWheelEvent>() {
+            self.last_scroll_wheel = Some(std::time::Instant::now());
+        }
         if event.is::<crate::MouseExitEvent>() {
             self.pointer_inside_window = false;
         } else if event.is::<MouseMoveEvent>()

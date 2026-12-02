@@ -451,6 +451,11 @@ impl WindowsPlatform {
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
+                // Hydra patch: on WARP (Direct3D on the CPU) windows draw at most 30 times a
+                // second, whatever the display's refresh rate: each frame costs CPU time the
+                // app needs.
+                let mut software = is_software_adapter(&directx_device.adapter);
+                let mut last_redraw: Option<std::time::Instant> = None;
                 loop {
                     let signal_source = vsync_provider.wait_for_vsync();
                     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
@@ -469,6 +474,16 @@ impl WindowsPlatform {
                         ) {
                             panic!("Device lost: {err}");
                         }
+                        software = is_software_adapter(&directx_device.adapter);
+                    }
+                    if software {
+                        let now = std::time::Instant::now();
+                        if last_redraw.is_some_and(|last| {
+                            now.duration_since(last) < software_frame_interval()
+                        }) {
+                            continue;
+                        }
+                        last_redraw = Some(now);
                     }
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
@@ -494,6 +509,27 @@ impl WindowsPlatform {
             })
             .unwrap();
     }
+}
+
+/// Hydra patch: redraws a second on WARP, at most (`GPUI_SOFTWARE_FPS`, measuring, sets another).
+const SOFTWARE_FPS: f32 = 30.0;
+/// The share of the period the redraw interval takes: a little under it, so the display's vsync
+/// that ends it still counts.
+const SOFTWARE_PERIOD_SHARE: f32 = 0.96;
+
+/// Hydra patch: the shortest time between redraws on WARP: 30 a second (a little under the
+/// period, so a 60 Hz display's second vsync still counts). `GPUI_SOFTWARE_FPS` (measuring)
+/// sets another rate.
+fn software_frame_interval() -> std::time::Duration {
+    static INTERVAL: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let fps = std::env::var("GPUI_SOFTWARE_FPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|fps| *fps >= 1.0)
+            .unwrap_or(SOFTWARE_FPS);
+        std::time::Duration::from_secs_f32(SOFTWARE_PERIOD_SHARE / fps)
+    })
 }
 
 fn encode_restart_arguments(arguments: &[OsString]) -> OsString {

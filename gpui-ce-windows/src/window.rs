@@ -31,6 +31,9 @@ use crate::direct_manipulation::DirectManipulationHandler;
 use crate::*;
 use gpui::*;
 
+/// Hydra patch: the longest a new window stays cloaked waiting for its first frame, in seconds.
+const FIRST_PAINT_CLOAK_SECS: u64 = 3;
+
 pub(crate) struct WindowsWindow(pub Rc<WindowsWindowInner>);
 
 impl std::ops::Deref for WindowsWindow {
@@ -72,6 +75,9 @@ pub struct WindowsWindowState {
     /// and when a forced render was requested while another draw was in
     /// progress and had to be deferred.
     pub force_render_pending: Cell<bool>,
+    /// Hydra patch: a new window is cloaked until it presents its first frame, or until this
+    /// deadline (`util::set_window_cloaked`).
+    pub(crate) cloaked_until: Cell<Option<std::time::Instant>>,
 
     pub click_state: ClickState,
     pub current_cursor: Cell<Option<HCURSOR>>,
@@ -177,6 +183,7 @@ impl WindowsWindowState {
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
+            cloaked_until: Cell::new(None),
             click_state,
             current_cursor: Cell::new(current_cursor),
             cursor_visible,
@@ -579,6 +586,14 @@ impl WindowsWindow {
             params.keep_given_bounds,
             &this.state.border_offset,
         )?;
+        // Hydra patch: shown cloaked, so it appears with its first frame drawn, not empty while
+        // that frame is drawn (`events::draw_window` uncloaks it).
+        if params.show && first_paint_cloak() {
+            set_window_cloaked(hwnd, true);
+            this.state.cloaked_until.set(Some(
+                std::time::Instant::now() + std::time::Duration::from_secs(FIRST_PAINT_CLOAK_SECS),
+            ));
+        }
         if params.show && params.keep_given_bounds {
             // Hydra patch: SetWindowPlacement moves a window that would be
             // entirely off screen back onto one; SetWindowPos doesn't. The
@@ -611,6 +626,20 @@ impl WindowsWindow {
                 placement,
                 state: WindowOpenState::Windowed,
             }));
+        }
+        if std::env::var_os("GPUI_STARTUP_STATS").is_some_and(|v| v != "0") {
+            eprintln!(
+                "startup: window {:?} ({:?}, {}) {} at {:.0} ms",
+                hwnd,
+                params.kind,
+                params.bounds.size,
+                if params.show {
+                    "shown"
+                } else {
+                    "created hidden"
+                },
+                crate::directx_renderer::ms_since_process_start()
+            );
         }
 
         Ok(Self(this))

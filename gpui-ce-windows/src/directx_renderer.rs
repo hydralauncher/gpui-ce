@@ -24,7 +24,7 @@ use smallvec::SmallVec;
 use wgsl_rs::std::{vec2f, vec4f};
 use windows::{
     Win32::{
-        Foundation::{FreeLibrary, HMODULE, HWND},
+        Foundation::{FreeLibrary, HMODULE, HWND, RECT},
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
@@ -38,11 +38,20 @@ use windows::{
 };
 use windows_061::core::Interface as _;
 
+use crate::damage::{
+    Area, Damage, DamageTracker, Frame, MAX_RECTS, QuadCut, ShadowCut, Shift, backdrop_input,
+    composited_overlays, group_output, monochrome_area, occluding_order, occlusion_pieces,
+    overlay_hash, path_area, polychrome_area, quad_area, quad_cuts, reads_flat_color, shadow_area,
+    shadow_cuts, subpixel_area, underline_area, visible_runs, visible_runs_inside,
+};
 use crate::directx_renderer::shader_resources::ShaderModule;
 use crate::*;
 use gpui::*;
 
 pub(crate) const DISABLE_DIRECT_COMPOSITION: &str = "GPUI_DISABLE_DIRECT_COMPOSITION";
+/// Hydra patch: `GPUI_DISABLE_DAMAGE=1` redraws the whole window every frame (damage tracking
+/// off), to tell a damage-tracking artifact from anything else.
+const DISABLE_DAMAGE: &str = "GPUI_DISABLE_DAMAGE";
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 // This configuration is used for MSAA rendering on paths only, and it's guaranteed to be supported by DirectX 11.
 const PATH_MULTISAMPLE_COUNT: u32 = 4;
@@ -90,6 +99,333 @@ pub(crate) struct DirectXRenderer {
     active_render_target: Option<ID3D11RenderTargetView>,
     path_rasterization_vertices: Vec<PathRasterizationVertex>,
     path_sprites: Vec<PathSprite>,
+
+    /// Hydra patch: what changed since the last frame (`damage.rs`).
+    damage: DamageTracker,
+    /// Hydra patch: frames redraw only their damage (`ClearView` is there and
+    /// `GPUI_DISABLE_DAMAGE` isn't set).
+    damage_enabled: bool,
+    /// Hydra patch: the adapter is WARP (Direct3D on the CPU): backdrop blurs aren't drawn.
+    software: bool,
+    /// Hydra patch: the window rectangle this frame redraws (device pixels); main-scene draws
+    /// are scissored to it.
+    frame_scissor: RECT,
+    /// Hydra patch: isolated groups open while drawing. Their children draw unscissored into
+    /// the group's target (a transform group's children paint untransformed, elsewhere).
+    isolated_depth: usize,
+    /// Hydra patch: the last frame's background was opaque (it is the canvas' clear color).
+    last_opaque: Option<bool>,
+    /// Hydra patch: what the last presents changed (newest first, `None`: all of it). The
+    /// swap chain's buffers rotate in order, so the one drawn into now last held the frame
+    /// `BUFFER_COUNT` presents ago: it misses those presents' changes and this frame's.
+    presented: std::collections::VecDeque<Option<SmallVec<[RECT; 5]>>>,
+    /// Hydra patch: `GPUI_DAMAGE_STATS=1` prints what frames redrew every 2 seconds.
+    stats: Option<DamageStats>,
+    /// Hydra patch: `GPUI_WARP_PROFILE=1` times each step of a frame on the device.
+    warp_profile: Option<WarpProfile>,
+    /// Hydra patch: `GPUI_STARTUP_STATS=1` times the first frames.
+    startup: Option<StartupStats>,
+    /// Hydra patch: whether a frame was ever presented (a new window waits cloaked for it).
+    ever_presented: bool,
+    /// Hydra patch: whether the last frame drew composited overlays over the presented frame
+    /// (`damage::composited_overlays`), and what they drew.
+    overlay_composite: bool,
+    /// Hydra patch: whether the last frame had quads marked as overlays at all.
+    overlay_marked: bool,
+    overlay_hash: u64,
+    /// Hydra patch: where the last frame drew them (cleared to the canvas again first).
+    overlay_rects: SmallVec<[RECT; 8]>,
+}
+
+/// Hydra patch (measuring only): `GPUI_STARTUP_STATS=1` prints when the renderer was made and
+/// when each of the first three frames entered the renderer, was submitted and was finished by
+/// the device (it waits for that), in milliseconds since the process started.
+struct StartupStats {
+    query: ID3D11Query,
+    frames: u32,
+}
+
+impl StartupStats {
+    fn new(device: &ID3D11Device) -> Option<Self> {
+        if std::env::var_os("GPUI_STARTUP_STATS").is_none_or(|v| v == "0") {
+            return None;
+        }
+        let desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
+        let mut query = None;
+        unsafe { device.CreateQuery(&desc, Some(&mut query)) }.ok()?;
+        Some(Self {
+            query: query?,
+            frames: 0,
+        })
+    }
+
+    /// Waits until the device has done everything submitted.
+    fn wait(&self, ctx: &ID3D11DeviceContext) {
+        unsafe {
+            ctx.End(&self.query);
+            loop {
+                let mut done: i32 = 0;
+                let _ = ctx.GetData(
+                    &self.query,
+                    Some(&mut done as *mut i32 as *mut core::ffi::c_void),
+                    std::mem::size_of::<i32>() as u32,
+                    0,
+                );
+                if done != 0 {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+/// Hydra patch (measuring only): milliseconds since this process was created.
+pub(crate) fn ms_since_process_start() -> f64 {
+    use windows::Win32::{
+        Foundation::FILETIME,
+        System::{
+            SystemInformation::GetSystemTimePreciseAsFileTime,
+            Threading::{GetCurrentProcess, GetProcessTimes},
+        },
+    };
+    let ticks = |time: FILETIME| ((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64;
+    let (mut created, mut exited, mut kernel, mut user) = Default::default();
+    if unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .is_err()
+    {
+        return 0.0;
+    }
+    let now = unsafe { GetSystemTimePreciseAsFileTime() };
+    ticks(now).saturating_sub(ticks(created)) as f64 / 10_000.0
+}
+
+/// Hydra patch (measuring only): `GPUI_WARP_PROFILE=1` waits for the device after each step of
+/// a frame and books how long the step took, so a software renderer's work (which runs on its
+/// own threads, after the calls return) shows per step. Printed every 2 seconds. It stalls the
+/// pipeline, so frames take longer overall.
+struct WarpProfile {
+    query: ID3D11Query,
+    since: std::time::Instant,
+    last: std::time::Instant,
+    frames: u32,
+    steps: Vec<(&'static str, f64)>,
+    /// The part of each step's time spent in the calls, before waiting for the device.
+    submit: Vec<(&'static str, f64)>,
+    /// `GPUI_WARP_PROFILE=2`: each render command of a pass is its own step.
+    detail: bool,
+    /// Instances drawn per step (detail only).
+    instances: Vec<(&'static str, f64)>,
+}
+
+impl WarpProfile {
+    fn new(device: &ID3D11Device) -> Option<Self> {
+        let level = std::env::var("GPUI_WARP_PROFILE").unwrap_or_default();
+        if level != "1" && level != "2" {
+            return None;
+        }
+        let desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
+        let mut query = None;
+        unsafe { device.CreateQuery(&desc, Some(&mut query)) }.ok()?;
+        let now = std::time::Instant::now();
+        Some(Self {
+            query: query?,
+            since: now,
+            last: now,
+            frames: 0,
+            steps: Vec::new(),
+            submit: Vec::new(),
+            detail: level == "2",
+            instances: Vec::new(),
+        })
+    }
+
+    fn start(&mut self) {
+        self.last = std::time::Instant::now();
+    }
+
+    /// Waits until the device has done everything submitted, and books the time since the
+    /// last mark under `step`.
+    fn mark(&mut self, ctx: &ID3D11DeviceContext, step: &'static str) {
+        // the calls of the step themselves (the CPU side), before waiting for the device
+        let submitted = std::time::Instant::now();
+        let submit_ms = submitted.duration_since(self.last).as_secs_f64() * 1000.0;
+        match self.submit.iter_mut().find(|(name, _)| *name == step) {
+            Some(entry) => entry.1 += submit_ms,
+            None => self.submit.push((step, submit_ms)),
+        }
+        unsafe {
+            ctx.End(&self.query);
+            loop {
+                let mut done: i32 = 0;
+                let _ = ctx.GetData(
+                    &self.query,
+                    Some(&mut done as *mut i32 as *mut core::ffi::c_void),
+                    std::mem::size_of::<i32>() as u32,
+                    0,
+                );
+                if done != 0 {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+        let now = std::time::Instant::now();
+        let ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
+        self.last = now;
+        match self.steps.iter_mut().find(|(name, _)| *name == step) {
+            Some(entry) => entry.1 += ms,
+            None => self.steps.push((step, ms)),
+        }
+    }
+
+    fn end_frame(&mut self) {
+        self.frames += 1;
+        if self.since.elapsed().as_secs_f64() < 2.0 {
+            return;
+        }
+        let frames = self.frames as f64;
+        let draws = DRAW_CALLS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64;
+        let passes = PASSES.swap(0, std::sync::atomic::Ordering::Relaxed) as f64;
+        eprintln!(
+            "warp-profile: {} frames, {:.1} passes and {:.0} draw calls each; ms per frame: {}",
+            self.frames,
+            passes / frames,
+            draws / frames,
+            self.steps
+                .iter()
+                .map(|(name, ms)| {
+                    let submit = self
+                        .submit
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map_or(0.0, |(_, ms)| *ms);
+                    let instances = self
+                        .instances
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, count)| format!(", {:.0} inst", count / frames))
+                        .unwrap_or_default();
+                    format!(
+                        "{name} {:.1} ({:.1} calls{instances})",
+                        ms / frames,
+                        submit / frames
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        self.steps.clear();
+        self.submit.clear();
+        self.instances.clear();
+        self.frames = 0;
+        self.since = std::time::Instant::now();
+    }
+}
+
+/// Hydra patch: frames drawn over a 2-second window (`GPUI_DAMAGE_STATS=1`).
+struct DamageStats {
+    since: std::time::Instant,
+    skipped: u32,
+    partial: u32,
+    /// Partial frames that shifted a scrolled region.
+    shifted: u32,
+    full: u32,
+    /// Redrawn pixels over window pixels, summed over drawn frames.
+    coverage: f64,
+    /// Hydra patch: quad pixels rasterized over window pixels, summed over drawn frames.
+    quad_coverage: f64,
+    /// Hydra patch: quad instances submitted (vertex-shaded), summed over drawn frames.
+    quad_instances: u64,
+    /// Wall time of drawing and presenting, summed and the longest.
+    total_ms: f64,
+    max_ms: f64,
+    reasons: std::collections::BTreeMap<&'static str, u32>,
+}
+
+impl DamageStats {
+    fn new() -> Self {
+        Self {
+            since: std::time::Instant::now(),
+            skipped: 0,
+            partial: 0,
+            shifted: 0,
+            full: 0,
+            coverage: 0.0,
+            quad_coverage: 0.0,
+            quad_instances: 0,
+            total_ms: 0.0,
+            max_ms: 0.0,
+            reasons: Default::default(),
+        }
+    }
+
+    fn report(&mut self, width: u32, height: u32, software: bool) {
+        if self.since.elapsed() < std::time::Duration::from_secs(2) {
+            return;
+        }
+        let drawn = self.partial + self.full;
+        if drawn + self.skipped > 0 {
+            let reasons = self
+                .reasons
+                .iter()
+                .map(|(reason, count)| format!("{count} {reason}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            eprintln!(
+                "damage {width}x{height}{}: {drawn} drawn ({} full, {} partial, {} of them \
+                 shifted), {} skipped; {:.0}% of the window redrawn per drawn frame, quads \
+                 {:.2}x that, {:.0} quad instances; draw+present {:.1} ms mean, {:.1} ms max; \
+                 full because: {}",
+                if software { " WARP" } else { "" },
+                self.full,
+                self.partial,
+                self.shifted,
+                self.skipped,
+                if drawn > 0 {
+                    100.0 * self.coverage / drawn as f64
+                } else {
+                    0.0
+                },
+                if self.coverage > 0.0 {
+                    self.quad_coverage / self.coverage
+                } else {
+                    0.0
+                },
+                if drawn > 0 {
+                    self.quad_instances as f64 / drawn as f64
+                } else {
+                    0.0
+                },
+                if drawn > 0 {
+                    self.total_ms / drawn as f64
+                } else {
+                    0.0
+                },
+                self.max_ms,
+                if reasons.is_empty() {
+                    "-".into()
+                } else {
+                    reasons
+                },
+            );
+        }
+        *self = Self::new();
+    }
 }
 
 /// Direct3D objects
@@ -99,13 +435,19 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    /// Hydra patch: for `ClearView`, which clears only the redrawn rectangle.
+    device_context1: Option<ID3D11DeviceContext1>,
+    /// Hydra patch: `CopySubresourceRegion1` may copy a texture onto itself, overlapping
+    /// (`D3D11_FEATURE_DATA_D3D11_OPTIONS::CopyWithOverlap`): a scroll moves the canvas in one
+    /// copy instead of two through a scratch texture.
+    copy_with_overlap: bool,
     dxgi_device: Option<IDXGIDevice>,
     annotation: Option<ID3DUserDefinedAnnotation>,
 }
 
 struct DirectXResources {
     // Direct3D rendering objects
-    swap_chain: IDXGISwapChain1,
+    swap_chain: Option<IDXGISwapChain1>,
     // The default rasterizer state, and the same with the scissor test (blur passes).
     rasterizer: ID3D11RasterizerState,
     scissor_rasterizer: ID3D11RasterizerState,
@@ -117,6 +459,13 @@ struct DirectXResources {
 
     // Offscreen targets are absent until a scene actually needs a blur/filter pass.
     blur: Option<BlurResources>,
+
+    // Hydra patch: the frame, kept between frames so the next one redraws only what changed.
+    // Scenes draw here and the result is copied into the swap chain's buffer. Absent until the
+    // first frame after creation or a resize.
+    canvas: Option<ColorTarget>,
+    // Hydra patch: where a scrolled region's pixels pass through on their way (`shift_canvas`).
+    shift_scratch: Option<ID3D11Texture2D>,
 
     // Views for capture textures that are referenced by the current scene. Keeping the
     // underlying texture alive makes its COM pointer a stable cache key.
@@ -218,15 +567,14 @@ impl PathResources {
 }
 
 struct ColorTarget {
-    #[expect(dead_code)]
     texture: ID3D11Texture2D,
     target: Option<ID3D11RenderTargetView>,
     source: Option<ID3D11ShaderResourceView>,
 }
 
-/// The scene and isolated groups use full-resolution targets; blur scratch uses half resolution.
+/// Isolated groups use full-resolution targets; blur scratch uses half resolution. (The scene
+/// draws into `DirectXResources::canvas`.)
 struct BlurResources {
-    scene: ColorTarget,
     scratch: Option<[ColorTarget; 2]>,
     snapshot: Option<ColorTarget>,
     groups: Vec<ColorTarget>,
@@ -329,12 +677,28 @@ impl DirectXRendererDevices {
             Some(device.cast().context("Creating DXGI device")?)
         };
         let annotation = device_context.cast().ok();
+        let device_context1: Option<ID3D11DeviceContext1> = device_context.cast().ok();
+        let copy_with_overlap = device_context1.is_some() && {
+            let mut options = D3D11_FEATURE_DATA_D3D11_OPTIONS::default();
+            unsafe {
+                device.CheckFeatureSupport(
+                    D3D11_FEATURE_D3D11_OPTIONS,
+                    &mut options as *mut _ as *mut _,
+                    std::mem::size_of::<D3D11_FEATURE_DATA_D3D11_OPTIONS>() as u32,
+                )
+            }
+            .is_ok()
+                && options.CopyWithOverlap.as_bool()
+        };
+        log::info!("Direct3D copies with overlap: {copy_with_overlap}");
 
         Ok(Self {
             adapter: adapter.clone(),
             dxgi_factory: dxgi_factory.clone(),
             device: device.clone(),
             device_context: device_context.clone(),
+            device_context1,
+            copy_with_overlap,
             dxgi_device,
             annotation,
         })
@@ -351,6 +715,7 @@ impl DirectXRenderer {
             log::info!("Direct Composition is disabled.");
         }
 
+        let begun = std::time::Instant::now();
         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
             .context("Creating DirectX devices")?;
         let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
@@ -359,8 +724,10 @@ impl DirectXRenderer {
             .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
+        let before_pipelines = begun.elapsed();
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectX render pipelines")?;
+        let pipelines_took = begun.elapsed() - before_pipelines;
 
         let direct_composition = if disable_direct_composition {
             None
@@ -368,11 +735,24 @@ impl DirectXRenderer {
             let composition = DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), hwnd)
                 .context("Creating DirectComposition")?;
             composition
-                .set_swap_chain(&resources.swap_chain)
+                .set_swap_chain(resources.swap_chain()?)
                 .context("Setting swap chain for DirectComposition")?;
             Some(composition)
         };
 
+        let software = is_software_adapter(&devices.adapter);
+        let damage_enabled = damage_enabled(&devices);
+        let warp_profile = WarpProfile::new(&devices.device);
+        let startup = StartupStats::new(&devices.device);
+        if startup.is_some() {
+            eprintln!(
+                "startup: renderer ready at {:.0} ms ({:.0} ms: swap chain and buffers {:.0}, pipelines {:.0})",
+                ms_since_process_start(),
+                begun.elapsed().as_secs_f64() * 1000.0,
+                before_pipelines.as_secs_f64() * 1000.0,
+                pipelines_took.as_secs_f64() * 1000.0,
+            );
+        }
         Ok(DirectXRenderer {
             hwnd,
             atlas,
@@ -388,14 +768,133 @@ impl DirectXRenderer {
             active_render_target: None,
             path_rasterization_vertices: Vec::new(),
             path_sprites: Vec::new(),
+            damage: DamageTracker::new(),
+            damage_enabled,
+            software,
+            frame_scissor: RECT::default(),
+            isolated_depth: 0,
+            last_opaque: None,
+            presented: std::collections::VecDeque::new(),
+            stats: std::env::var_os("GPUI_DAMAGE_STATS")
+                .is_some_and(|value| !value.is_empty() && value != "0")
+                .then(DamageStats::new),
+            warp_profile,
+            startup,
+            ever_presented: false,
+            overlay_composite: false,
+            overlay_marked: false,
+            overlay_hash: 0,
+            overlay_rects: SmallVec::new(),
         })
+    }
+
+    pub(crate) fn new_offscreen(directx_devices: &DirectXDevices) -> Result<Self> {
+        let devices = DirectXRendererDevices::new(directx_devices, true)
+            .context("Creating DirectX devices")?;
+        let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
+        let resources = DirectXResources::new_offscreen(&devices, 1, 1)
+            .context("Creating DirectX resources")?;
+        let globals = DirectXGlobalElements::new(&devices.device)
+            .context("Creating DirectX global elements")?;
+        let pipelines = DirectXRenderPipelines::new(&devices.device)
+            .context("Creating DirectX render pipelines")?;
+        let software = is_software_adapter(&devices.adapter);
+        let warp_profile = WarpProfile::new(&devices.device);
+        Ok(DirectXRenderer {
+            hwnd: HWND::default(),
+            atlas,
+            devices: Some(devices),
+            resources: Some(resources),
+            globals,
+            pipelines,
+            direct_composition: None,
+            font_info: Self::get_font_info(),
+            width: 1,
+            height: 1,
+            skip_draws: false,
+            active_render_target: None,
+            path_rasterization_vertices: Vec::new(),
+            path_sprites: Vec::new(),
+            // its owner reads the whole target each frame: drawn whole
+            damage: DamageTracker::new(),
+            damage_enabled: false,
+            software,
+            frame_scissor: RECT::default(),
+            isolated_depth: 0,
+            last_opaque: None,
+            presented: std::collections::VecDeque::new(),
+            stats: None,
+            warp_profile,
+            startup: None,
+            ever_presented: false,
+            overlay_composite: false,
+            overlay_marked: false,
+            overlay_hash: 0,
+            overlay_rects: SmallVec::new(),
+        })
+    }
+
+    pub(crate) fn draw_offscreen(&mut self, scene: &Scene) -> Result<()> {
+        let device = &self.devices.as_ref().context("devices missing")?.device;
+        unsafe { device.GetDeviceRemovedReason() }.context("The device was removed")?;
+        // drawn whole into the canvas, then copied into the target its owner reads
+        self.render_frame(
+            scene,
+            WindowBackgroundAppearance::Transparent,
+            None,
+            &[],
+            &[],
+        )
+    }
+
+    pub(crate) fn offscreen_target(&self) -> Option<ID3D11Texture2D> {
+        self.resources.as_ref()?.render_target.clone()
+    }
+
+    pub(crate) fn offscreen_device(&self) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+        let devices = self.devices.as_ref()?;
+        Some((devices.device.clone(), devices.device_context.clone()))
     }
 
     pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.atlas.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4]) -> Result<()> {
+    /// Hydra patch: whether this window has presented a frame yet.
+    pub(crate) fn has_presented(&self) -> bool {
+        self.ever_presented
+    }
+
+    /// Hydra patch: the window rectangle the following draws redraw (`None`: anywhere, such as
+    /// inside an isolated group), which upright quads are rasterized within.
+    fn set_pass_clip(&self, clip: Option<RECT>) -> Result<()> {
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let device_context = &self
+            .devices
+            .as_ref()
+            .context("devices missing")?
+            .device_context;
+        let pass_clip = clip.map_or(vec4f(0.0, 0.0, 0.0, 0.0), |rect| {
+            vec4f(
+                rect.left as f32,
+                rect.top as f32,
+                rect.right as f32,
+                rect.bottom as f32,
+            )
+        });
+        update_buffer(
+            device_context,
+            self.globals.globals_buffer.as_ref().unwrap(),
+            &[GlobalUniforms {
+                viewport_size: vec2f(resources.viewport.Width, resources.viewport.Height),
+                premultiplied_alpha: ShaderBool::Disabled,
+                padding: 0,
+                pass_clip,
+            }],
+        )
+    }
+
+    fn pre_draw(&self) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -411,6 +910,7 @@ impl DirectXRenderer {
                 // premultiplies in-shader; scene geometry blends straight alpha as before.
                 premultiplied_alpha: ShaderBool::Disabled,
                 padding: 0,
+                pass_clip: vec4f(0.0, 0.0, 0.0, 0.0),
             }],
         )?;
         update_buffer(
@@ -430,30 +930,196 @@ impl DirectXRenderer {
             }],
         )?;
         unsafe {
-            device_context.ClearRenderTargetView(
-                resources
-                    .render_target_view
-                    .as_ref()
-                    .context("missing render target view")?,
-                clear_color,
-            );
-            device_context
-                .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
         }
         Ok(())
     }
 
+    /// Hydra patch: `GPUI_WARP_PROFILE` step boundary (no-op when off).
+    fn profile_mark(&mut self, step: &'static str) {
+        if let (Some(profile), Some(devices)) = (&mut self.warp_profile, &self.devices) {
+            profile.mark(&devices.device_context, step);
+        }
+    }
+
+    /// Hydra patch (measuring only): `GPUI_WARP_PROFILE=2` books a render command of a pass and
+    /// the instances it drew under its primitive kind.
+    fn profile_detail(&mut self, step: &'static str, instances: u32) {
+        self.profile_mark(step);
+        if let Some(profile) = &mut self.warp_profile {
+            match profile.instances.iter_mut().find(|(name, _)| *name == step) {
+                Some(entry) => entry.1 += instances as f64,
+                None => profile.instances.push((step, instances as f64)),
+            }
+        }
+    }
+
+    /// Hydra patch: `dirty` (device pixels) is all that changed since the last present, so DWM
+    /// composes only that; `None` presents the whole buffer.
     #[inline]
-    fn present(&mut self) -> Result<()> {
+    fn present(&mut self, dirty: Option<&[RECT]>) -> Result<()> {
+        // an offscreen renderer has no swap chain: its owner reads the render target
+        let Some(swap_chain) = self
+            .resources
+            .as_ref()
+            .expect("resources missing")
+            .swap_chain
+            .as_ref()
+        else {
+            return Ok(());
+        };
         let result = unsafe {
-            self.resources
-                .as_ref()
-                .expect("resources missing")
-                .swap_chain
-                .Present(0, DXGI_PRESENT(0))
+            match dirty {
+                Some(rects) if !rects.is_empty() => {
+                    let mut rects: SmallVec<[RECT; 5]> = rects.iter().copied().collect();
+                    let parameters = DXGI_PRESENT_PARAMETERS {
+                        DirtyRectsCount: rects.len() as u32,
+                        pDirtyRects: rects.as_mut_ptr(),
+                        pScrollRect: std::ptr::null_mut(),
+                        pScrollOffset: std::ptr::null_mut(),
+                    };
+                    swap_chain.Present1(0, DXGI_PRESENT(0), &parameters)
+                }
+                _ => swap_chain.Present(0, DXGI_PRESENT(0)),
+            }
         };
         result.ok().context("Presenting swap chain failed")
+    }
+
+    /// Hydra patch: a scroll: the canvas pixels `shift.dy` above `shift.area` move into it, in
+    /// one overlapping copy where the device allows it (`copy_with_overlap`), else through a
+    /// scratch texture.
+    fn shift_canvas(
+        &mut self,
+        ctx: &ID3D11DeviceContext,
+        canvas: &ID3D11Texture2D,
+        shift: Shift,
+    ) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let area = shift.area;
+        let source = D3D11_BOX {
+            left: area.left as u32,
+            top: (area.top - shift.dy) as u32,
+            front: 0,
+            right: area.right as u32,
+            bottom: (area.bottom - shift.dy) as u32,
+            back: 1,
+        };
+        if devices.copy_with_overlap
+            && let Some(ctx1) = devices.device_context1.as_ref()
+        {
+            unsafe {
+                ctx.OMSetRenderTargets(None, None);
+                ctx1.CopySubresourceRegion1(
+                    canvas,
+                    0,
+                    area.left as u32,
+                    area.top as u32,
+                    0,
+                    canvas,
+                    0,
+                    Some(&source),
+                    0,
+                );
+            }
+            return Ok(());
+        }
+        let device = &devices.device;
+        let resources = self.resources.as_mut().context("resources missing")?;
+        if resources.shift_scratch.is_none() {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { canvas.GetDesc(&mut desc) };
+            desc.BindFlags = 0;
+            let mut texture = None;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+            resources.shift_scratch = texture;
+        }
+        let scratch = resources
+            .shift_scratch
+            .as_ref()
+            .context("shift scratch missing")?;
+        let moved = D3D11_BOX {
+            left: area.left as u32,
+            top: area.top as u32,
+            front: 0,
+            right: area.right as u32,
+            bottom: area.bottom as u32,
+            back: 1,
+        };
+        unsafe {
+            ctx.OMSetRenderTargets(None, None);
+            ctx.CopySubresourceRegion(
+                scratch,
+                0,
+                area.left as u32,
+                area.top as u32,
+                0,
+                canvas,
+                0,
+                Some(&source),
+            );
+            ctx.CopySubresourceRegion(
+                canvas,
+                0,
+                area.left as u32,
+                area.top as u32,
+                0,
+                scratch,
+                0,
+                Some(&moved),
+            );
+        }
+        Ok(())
+    }
+
+    /// Hydra patch: the canvas rectangles the swap chain's current buffer misses: this frame's
+    /// changes and those of the presents since that buffer was last presented. `None`: copy the
+    /// whole canvas (a full frame, an unknown history, or too much to copy piece by piece).
+    fn back_buffer_rects(&self, frame: Option<&Frame>) -> Option<SmallVec<[RECT; 48]>> {
+        let frame = frame?;
+        if self.presented.len() < BUFFER_COUNT - 1 {
+            return None;
+        }
+        let mut all: SmallVec<[RECT; 48]> = frame.dirty().into_iter().collect();
+        for presented in self.presented.iter().take(BUFFER_COUNT - 1) {
+            all.extend(presented.as_ref()?.iter().copied());
+        }
+        // A scroll's shifted region comes back from each of those presents: copy it once.
+        all.sort_by_key(|r| {
+            std::cmp::Reverse((r.right - r.left) as i64 * (r.bottom - r.top) as i64)
+        });
+        let mut rects: SmallVec<[RECT; 48]> = SmallVec::new();
+        for r in all {
+            if !rects.iter().any(|k| {
+                k.left <= r.left && k.top <= r.top && k.right >= r.right && k.bottom >= r.bottom
+            }) {
+                rects.push(r);
+            }
+        }
+        let pixels = rects
+            .iter()
+            .map(|r| (r.right - r.left).max(0) as f64 * (r.bottom - r.top).max(0) as f64)
+            .sum::<f64>();
+        if rects.len() > 48 || pixels > 0.6 * self.width as f64 * self.height as f64 {
+            return None;
+        }
+        Some(rects)
+    }
+
+    /// Hydra patch: scissor main-scene draws to this frame's rectangle; inside an isolated group,
+    /// draw unscissored into the group's target.
+    fn apply_scissor(&self, ctx: &ID3D11DeviceContext) {
+        let Some(resources) = self.resources.as_ref() else {
+            return;
+        };
+        unsafe {
+            if self.isolated_depth == 0 {
+                ctx.RSSetState(&resources.scissor_rasterizer);
+                ctx.RSSetScissorRects(Some(&[self.frame_scissor]));
+            } else {
+                ctx.RSSetState(&resources.rasterizer);
+            }
+        }
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
@@ -464,6 +1130,10 @@ impl DirectXRenderer {
     }
 
     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+        anyhow::ensure!(
+            !self.hwnd.is_invalid(),
+            "an offscreen renderer is rebuilt by its owner"
+        );
         let disable_direct_composition = self.direct_composition.is_none();
 
         unsafe {
@@ -509,7 +1179,7 @@ impl DirectXRenderer {
         } else {
             let composition =
                 DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), self.hwnd)?;
-            composition.set_swap_chain(&resources.swap_chain)?;
+            composition.set_swap_chain(resources.swap_chain()?)?;
             Some(composition)
         };
 
@@ -521,6 +1191,11 @@ impl DirectXRenderer {
                 .device_context
                 .OMSetRenderTargets(Some(slice::from_ref(&resources.render_target_view)), None);
         }
+        self.software = is_software_adapter(&devices.adapter);
+        self.damage_enabled = damage_enabled(&devices);
+        self.warp_profile = WarpProfile::new(&devices.device);
+        self.damage.invalidate();
+        self.presented.clear();
         self.devices = Some(devices);
         self.resources = Some(resources);
         self.globals = globals;
@@ -538,27 +1213,193 @@ impl DirectXRenderer {
         if self.skip_draws {
             // skip drawing this frame, we just recovered from a device lost event
             // and so likely do not have the textures anymore that are required for drawing
+            self.damage.invalidate();
+            self.presented.clear();
+            self.presented.clear();
             return Ok(());
         }
-        self.render(scene, background_appearance)?;
-        self.present()
+        let opaque = background_appearance.is_opaque();
+        if self.last_opaque != Some(opaque) {
+            self.last_opaque = Some(opaque);
+            self.damage.invalidate();
+            self.presented.clear();
+            self.presented.clear();
+        }
+        if let Some(profile) = &mut self.warp_profile {
+            profile.start();
+        }
+        // Hydra patch: on a software renderer, translucent overlays fixed over moving content
+        // stay out of the canvas and are drawn over each presented frame (`overlays`), so a
+        // scroll moves the canvas under them. Switching that on or off redraws everything.
+        let overlays: SmallVec<[usize; 8]> = if self.software && self.damage_enabled {
+            composited_overlays(scene).unwrap_or_default()
+        } else {
+            SmallVec::new()
+        };
+        // (an overlay that comes or goes needs nothing redrawn: the canvas never held it)
+        let marked = scene.quads.iter().any(|quad| quad.padding == 1);
+        if !overlays.is_empty() != self.overlay_composite {
+            if marked && self.overlay_marked {
+                self.damage.invalidate();
+            }
+            self.overlay_composite = !overlays.is_empty();
+        }
+        self.overlay_marked = marked;
+        let overlay_drawn = if overlays.is_empty() {
+            0
+        } else {
+            overlay_hash(scene, &overlays)
+        };
+        let overlay_changed =
+            std::mem::replace(&mut self.overlay_hash, overlay_drawn) != overlay_drawn;
+        // Hydra patch: redraw and present only what changed since the last frame.
+        let damage = if self.damage_enabled {
+            self.damage.compute(
+                scene,
+                self.width,
+                self.height,
+                self.atlas.removals(),
+                &self.atlas.take_removed_tiles(),
+                self.software,
+                self.software && !warp_backdrops(),
+                &overlays,
+            )
+        } else {
+            Damage::Full
+        };
+        let frame = match damage {
+            // the canvas holds, but the overlays drawn over it changed (or all went away:
+            // their old pixels are copied over from the canvas)
+            Damage::None if overlay_changed => Some(Frame {
+                rects: SmallVec::new(),
+                shift: None,
+            }),
+            Damage::None => {
+                if let Some(stats) = &mut self.stats {
+                    stats.skipped += 1;
+                    stats.report(self.width, self.height, self.software);
+                }
+                return Ok(());
+            }
+            Damage::Partial(frame) => Some(frame),
+            Damage::Full => None,
+        };
+        let started = std::time::Instant::now();
+        let startup_at = self
+            .startup
+            .as_ref()
+            .filter(|startup| startup.frames < 3)
+            .map(|_| ms_since_process_start());
+        self.profile_mark("damage");
+        let mut dirty = frame.as_ref().map(Frame::dirty);
+        // the overlays are drawn over the presented frame every time, after the canvas is
+        // copied again where they are and where the last frame drew them
+        let overlay_rects: SmallVec<[RECT; 8]> = overlays
+            .iter()
+            .filter_map(|&index| quad_area(&scene.quads[index]).to_rect(self.width, self.height))
+            .collect();
+        let mut overlay_clears = std::mem::replace(&mut self.overlay_rects, overlay_rects.clone());
+        overlay_clears.extend(overlay_rects.iter().copied());
+        if let Some(dirty) = &mut dirty {
+            dirty.extend(overlay_clears.iter().copied());
+        }
+        let result = self
+            .render_frame(
+                scene,
+                background_appearance,
+                frame.as_ref(),
+                &overlays,
+                &overlay_clears,
+            )
+            .and_then(|()| self.present(dirty.as_deref()));
+        self.profile_mark("present");
+        if let Some(profile) = &mut self.warp_profile {
+            profile.end_frame();
+        }
+        if let (Some(at), Some(startup), Some(devices)) =
+            (startup_at, &mut self.startup, &self.devices)
+        {
+            startup.frames += 1;
+            let submitted = ms_since_process_start();
+            startup.wait(&devices.device_context);
+            eprintln!(
+                "startup: frame {} ({}x{}, {}) entered at {at:.0} ms, submitted at {submitted:.0} ms, finished on the device at {:.0} ms",
+                startup.frames,
+                self.width,
+                self.height,
+                if frame.is_some() { "partial" } else { "full" },
+                ms_since_process_start(),
+            );
+        }
+        if result.is_ok() {
+            self.presented.push_front(dirty.clone());
+            self.presented.truncate(BUFFER_COUNT - 1);
+            self.ever_presented = true;
+        }
+        if result.is_err() {
+            self.damage.invalidate();
+            self.presented.clear();
+            self.presented.clear();
+        }
+        if let Some(stats) = &mut self.stats {
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            stats.total_ms += ms;
+            stats.max_ms = stats.max_ms.max(ms);
+            match &frame {
+                Some(frame) => {
+                    stats.partial += 1;
+                    stats.shifted += frame.shift.is_some() as u32;
+                    stats.coverage += frame.share(self.width, self.height);
+                }
+                None => {
+                    stats.full += 1;
+                    stats.coverage += 1.0;
+                    let reason = if self.damage_enabled {
+                        self.damage.full_reason
+                    } else {
+                        "damage tracking off"
+                    };
+                    *stats.reasons.entry(reason).or_default() += 1;
+                }
+            }
+            stats.report(self.width, self.height, self.software);
+        }
+        result
     }
 
     /// Encodes a complete frame without presenting it. Window drawing and test readback share
     /// this path so batching, filters, and resource-retention behavior cannot diverge.
+    #[cfg(any(test, feature = "test-support"))]
     fn render(
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
-        self.pre_draw(&match background_appearance {
+        self.render_frame(scene, background_appearance, None, &[], &[])
+    }
+
+    /// Hydra patch: [`Self::render`] redrawing only `frame`'s rectangles of the canvas (after
+    /// shifting its scrolled region), which holds the last frame everywhere else; `None` redraws
+    /// all of it. Each rectangle runs the scene again under its scissor; groups and backdrop
+    /// blurs that touch nothing redrawn are skipped. The canvas is then copied into the swap
+    /// chain.
+    fn render_frame(
+        &mut self,
+        scene: &Scene,
+        background_appearance: WindowBackgroundAppearance,
+        frame: Option<&Frame>,
+        overlays: &[usize],
+        overlay_clears: &[RECT],
+    ) -> Result<()> {
+        let clear_color = match background_appearance {
             appearance if appearance.is_opaque() => [1.0f32; 4],
             _ => [0.0f32; 4],
-        })?;
+        };
+        self.pre_draw()?;
 
         self.upload_scene_buffers(scene)?;
+        self.profile_mark("upload");
 
-        let use_offscreen = scene.requires_offscreen_rendering();
         let requirements = scene.render_plan().requirements();
         let device = &self.devices.as_ref().context("devices missing")?.device;
         let resources = self.resources.as_mut().context("resources missing")?;
@@ -568,34 +1409,36 @@ impl DirectXRenderer {
             resources.ensure_path_resources(device)?;
         }
 
-        if use_offscreen {
+        if requirements.uses_offscreen_target {
             resources.ensure_blur_resources(device, requirements)?;
         }
+        resources.ensure_canvas(device)?;
 
         // Clone the views we need (AddRef) so the loop can rebind render targets without holding a
         // borrow of `self` across the `&mut self` draw_* calls.
-        let (scene_rtv, scene_srv, groups, swapchain_rtv) = {
+        let (canvas, canvas_rtv, canvas_srv, groups, swapchain) = {
             let resources = self.resources.as_ref().context("resources missing")?;
-            let (scene_rtv, scene_srv, groups) = resources
+            let canvas = resources.canvas.as_ref().context("canvas missing")?;
+            let groups = resources
                 .blur
                 .as_ref()
                 .map(|blur| {
-                    (
-                        blur.scene.target.clone(),
-                        blur.scene.source.clone(),
-                        blur.groups
-                            .iter()
-                            .map(|group| (group.target.clone(), group.source.clone()))
-                            .collect::<SmallVec<[_; MAX_FILTER_GROUP_DEPTH]>>(),
-                    )
+                    blur.groups
+                        .iter()
+                        .map(|group| (group.target.clone(), group.source.clone()))
+                        .collect::<SmallVec<[_; MAX_FILTER_GROUP_DEPTH]>>()
                 })
                 .unwrap_or_default();
 
             (
-                scene_rtv,
-                scene_srv,
+                canvas.texture.clone(),
+                canvas.target.clone(),
+                canvas.source.clone(),
                 groups,
-                resources.render_target_view.clone(),
+                resources
+                    .render_target
+                    .clone()
+                    .context("render target missing")?,
             )
         };
         let ctx = self
@@ -604,36 +1447,358 @@ impl DirectXRenderer {
             .context("devices missing")?
             .device_context
             .clone();
-
-        if use_offscreen {
-            unsafe {
-                if let Some(rtv) = scene_rtv.as_ref() {
-                    ctx.ClearRenderTargetView(rtv, &[0.0; 4]);
-                }
-                ctx.OMSetRenderTargets(Some(slice::from_ref(&scene_rtv)), None);
-            }
-            self.active_render_target = scene_rtv.clone();
-        } else {
-            self.active_render_target = swapchain_rtv.clone();
-        }
-
-        let mut targets = TargetStack::new((
-            self.active_render_target.clone(),
-            use_offscreen.then(|| scene_srv.clone()).flatten(),
-        ));
-
-        let annotation = self
+        let ctx1 = self
             .devices
             .as_ref()
-            .and_then(|devices| devices.annotation.clone())
-            .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
-        for command in scene.render_commands() {
-            let _annotation = annotation
+            .and_then(|devices| devices.device_context1.clone());
+
+        // A scroll: the region's last pixels move first.
+        if let Some(shift) = frame.and_then(|frame| frame.shift)
+            && !warp_skip().iter().any(|kind| kind == "shift")
+        {
+            self.shift_canvas(&ctx, &canvas, shift)?;
+        }
+        self.profile_mark("shift");
+        let window = RECT {
+            left: 0,
+            top: 0,
+            right: self.width as i32,
+            bottom: self.height as i32,
+        };
+        let partial = frame.is_some();
+        let rects: SmallVec<[RECT; MAX_RECTS]> = match frame {
+            Some(frame) => frame.rects.clone(),
+            None => SmallVec::from_slice(&[window]),
+        };
+        let skip_backdrops = self.software && !warp_backdrops();
+        let skip_shadows = self.software && !warp_shadows();
+        if std::env::var_os("GPUI_DAMAGE_STATS").is_some_and(|v| v == "2") {
+            let (mut paths, mut groups, mut batches) = (0, 0, 0);
+            for command in scene.render_commands() {
+                match command {
+                    RenderCommand::Batch(PrimitiveBatch::Paths { .. }) => paths += 1,
+                    RenderCommand::BeginFilter {
+                        target: FilterRenderTarget::Isolated(_),
+                        ..
+                    } => groups += 1,
+                    RenderCommand::Batch(_) => batches += 1,
+                    _ => {}
+                }
+            }
+            eprintln!(
+                "scene: {} passes, {paths} path batches, {groups} isolated groups, {batches} other batches, {} quads {} shadows {} mono {} poly",
+                rects.len(),
+                scene.quads.len(),
+                scene.shadows.len(),
+                scene.monochrome_sprites.len(),
+                scene.polychrome_sprites.len(),
+            );
+        }
+        // Hydra patch: each redrawn rectangle with the draw order an opaque box hides below in
+        // it; on a software renderer, cut where different boxes hide different layers.
+        let software = self.software;
+        let passes: SmallVec<[(RECT, gpui::DrawOrder); 32]> = rects
+            .iter()
+            .flat_map(|rect| -> SmallVec<[(RECT, gpui::DrawOrder); 16]> {
+                if occlusion_level() == 0 {
+                    SmallVec::from_slice(&[(*rect, 0)])
+                } else if partial && software && occlusion_level() >= 2 {
+                    occlusion_pieces(scene, *rect)
+                } else {
+                    SmallVec::from_slice(&[(
+                        *rect,
+                        occluding_order(scene, &Area::from_rect(*rect)),
+                    )])
+                }
+            })
+            .collect();
+        // Hydra patch: on a software renderer, each pass leaves out the parts of quads that
+        // opaque boxes drawn after them hide (a page background under its cards): copies of
+        // such a quad, each with its content mask narrowed to a visible piece, are appended to
+        // the quad buffer and drawn in its place.
+        let mut cuts: SmallVec<
+            [std::collections::HashMap<usize, Option<std::ops::Range<usize>>>; 32],
+        > = SmallVec::new();
+        let mut extra: Vec<gpui::Quad> = Vec::new();
+        if software && occlusion_level() >= 1 && !scene.quads.is_empty() {
+            let atlas = self.atlas.clone();
+            for (rect, hidden_below) in &passes {
+                let mut pass_cuts = std::collections::HashMap::new();
+                for (index, cut) in
+                    quad_cuts(scene, &Area::from_rect(*rect), *hidden_below, |tile| {
+                        atlas.is_opaque(tile)
+                    })
+                {
+                    match cut {
+                        QuadCut::Hidden => {
+                            pass_cuts.insert(index, None);
+                        }
+                        QuadCut::Visible { edges, interior } => {
+                            let start = scene.quads.len() + extra.len();
+                            let quad = &scene.quads[index];
+                            for piece in edges {
+                                let mut copy = *quad;
+                                copy.content_mask.bounds =
+                                    quad.content_mask.bounds.intersect(&piece.to_bounds());
+                                extra.push(copy);
+                            }
+                            // its plain fill there: no corners or borders (the single-color
+                            // shader draws it)
+                            for piece in interior {
+                                let mut copy = *quad;
+                                copy.content_mask.bounds =
+                                    quad.content_mask.bounds.intersect(&piece.to_bounds());
+                                copy.corner_radii = Default::default();
+                                copy.border_widths = Default::default();
+                                copy.corner_smoothing = 0.0;
+                                extra.push(copy);
+                            }
+                            pass_cuts.insert(index, Some(start..scene.quads.len() + extra.len()));
+                        }
+                    }
+                }
+                cuts.push(pass_cuts);
+            }
+            if !extra.is_empty() {
+                let mut all = Vec::with_capacity(scene.quads.len() + extra.len());
+                all.extend_from_slice(&scene.quads);
+                all.extend_from_slice(&extra);
+                let devices = self.devices.as_ref().context("devices missing")?;
+                self.pipelines.quad_pipeline.update_buffer(
+                    &devices.device,
+                    &devices.device_context,
+                    &all,
+                )?;
+            }
+        }
+        // Hydra patch: the same for shadows, against the opaque boxes drawn after them and their
+        // own element (an outer shadow stops at its border box): copies narrowed to the pieces
+        // that can show are appended to the shadow buffer.
+        let mut shadow_pass_cuts: SmallVec<
+            [std::collections::HashMap<usize, Option<std::ops::Range<usize>>>; 32],
+        > = SmallVec::new();
+        if software && occlusion_level() >= 1 && !scene.shadows.is_empty() {
+            let atlas = self.atlas.clone();
+            let mut shadow_extra: Vec<gpui::Shadow> = Vec::new();
+            for (rect, hidden_below) in &passes {
+                let mut pass_cuts = std::collections::HashMap::new();
+                for (index, cut) in
+                    shadow_cuts(scene, &Area::from_rect(*rect), *hidden_below, |tile| {
+                        atlas.is_opaque(tile)
+                    })
+                {
+                    match cut {
+                        ShadowCut::Hidden => {
+                            pass_cuts.insert(index, None);
+                        }
+                        ShadowCut::Visible(pieces) => {
+                            let start = scene.shadows.len() + shadow_extra.len();
+                            let shadow = &scene.shadows[index];
+                            for piece in pieces {
+                                let mut copy = *shadow;
+                                copy.content_mask.bounds =
+                                    shadow.content_mask.bounds.intersect(&piece.to_bounds());
+                                shadow_extra.push(copy);
+                            }
+                            pass_cuts.insert(
+                                index,
+                                Some(start..scene.shadows.len() + shadow_extra.len()),
+                            );
+                        }
+                    }
+                }
+                shadow_pass_cuts.push(pass_cuts);
+            }
+            if !shadow_extra.is_empty() {
+                let mut all = Vec::with_capacity(scene.shadows.len() + shadow_extra.len());
+                all.extend_from_slice(&scene.shadows);
+                all.extend_from_slice(&shadow_extra);
+                let devices = self.devices.as_ref().context("devices missing")?;
+                self.pipelines.shadow_pipeline.update_buffer(
+                    &devices.device,
+                    &devices.device_context,
+                    &all,
+                )?;
+            }
+        }
+        let detail = self
+            .warp_profile
+            .as_ref()
+            .is_some_and(|profile| profile.detail);
+        let use_plain = software && plain_quads_enabled();
+        for (pass_index, (rect, hidden_below)) in passes.into_iter().enumerate() {
+            let pass_cuts = cuts.get(pass_index);
+            let shadow_cuts_here = shadow_pass_cuts.get(pass_index);
+            // Clear what is redrawn; the rest of the canvas keeps the last frame.
+            unsafe {
+                let rtv = canvas_rtv.as_ref().context("canvas view missing")?;
+                match (partial, ctx1.as_ref()) {
+                    (true, Some(ctx1)) => ctx1.ClearView(rtv, &clear_color, Some(&[rect])),
+                    _ => ctx.ClearRenderTargetView(rtv, &clear_color),
+                }
+                ctx.OMSetRenderTargets(Some(slice::from_ref(&canvas_rtv)), None);
+            }
+            self.frame_scissor = rect;
+            self.isolated_depth = 0;
+            self.apply_scissor(&ctx);
+            if self.software {
+                self.set_pass_clip(Some(rect))?;
+            }
+            if detail {
+                INSTANCES.store(0, std::sync::atomic::Ordering::Relaxed);
+                self.profile_mark("clear");
+            }
+            let frame_area = Area::from_rect(rect);
+            if std::env::var_os("GPUI_DAMAGE_STATS").is_some_and(|v| v == "3" || v == "4") {
+                report_quad_layers(scene, &frame_area, hidden_below);
+            }
+            // Hydra patch: nesting depth of a group being skipped whole.
+            let mut skipping = 0usize;
+            self.active_render_target = canvas_rtv.clone();
+
+            let mut targets = TargetStack::new((canvas_rtv.clone(), canvas_srv.clone()));
+
+            let annotation = self
+                .devices
                 .as_ref()
-                .map(|annotation| Annotation::new(annotation, HSTRING::from(command.label())));
-            match command {
+                .and_then(|devices| devices.annotation.clone())
+                .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
+            for command in scene.render_commands() {
+                // Hydra patch: a group composited outside the redrawn rectangle is skipped whole;
+                // the canvas keeps its last composite there.
+                if skipping > 0 {
+                    match command {
+                        RenderCommand::BeginFilter { .. } => skipping += 1,
+                        RenderCommand::EndFilter { .. } => skipping -= 1,
+                        RenderCommand::Batch(_) => {}
+                    }
+                    continue;
+                }
+                let _annotation = annotation
+                    .as_ref()
+                    .map(|annotation| Annotation::new(annotation, HSTRING::from(command.label())));
+                // Hydra patch (measuring only): `GPUI_WARP_SKIP` leaves out the listed kinds.
+                if warp_skip().iter().any(|kind| kind == command_step(command)) {
+                    continue;
+                }
+                // Hydra patch: on the canvas, only the primitives that touch the redrawn
+                // rectangle are submitted (see `visible_runs`).
+                let cull = self.isolated_depth == 0;
+                match command {
+                // Hydra patch (measuring): `GPUI_WARP_SHADOWS=0` leaves shadows out on WARP.
+                    RenderCommand::Batch(PrimitiveBatch::Shadows { .. }) if skip_shadows => Ok(()),
+                // Hydra patch: on the canvas, the shadows that reach the redrawn rectangle, each
+                // cut one as its visible copies.
+                RenderCommand::Batch(PrimitiveBatch::Shadows { range, smoothed }) if cull => {
+                    let cut = |i: usize| shadow_cuts_here.and_then(|cuts| cuts.get(&i));
+                    let uncut = |start: usize, end: usize| {
+                        visible_runs(&(start..end), |i| {
+                            let shadow = &scene.shadows[i];
+                            shadow.order >= hidden_below
+                                && shadow_area(shadow).intersects(&frame_area)
+                        })
+                    };
+                    let mut runs: SmallVec<[std::ops::Range<usize>; 8]> = SmallVec::new();
+                    let mut start = range.start;
+                    for i in range.clone() {
+                        if let Some(copies) = cut(i) {
+                            runs.extend(uncut(start, i));
+                            start = i + 1;
+                            if let Some(copies) = copies {
+                                runs.push(copies.clone());
+                            }
+                        }
+                    }
+                    runs.extend(uncut(start, range.end));
+                    for run in &runs {
+                        self.draw_shadows(instance_range(run)?, *smoothed)?;
+                    }
+                    Ok(())
+                }
                 RenderCommand::Batch(PrimitiveBatch::Shadows { range, smoothed }) => {
                     self.draw_shadows(instance_range(range)?, *smoothed)
+                }
+                RenderCommand::Batch(PrimitiveBatch::Quads { range, smoothed }) if cull => {
+                    let cut = |i: usize| pass_cuts.and_then(|cuts| cuts.get(&i));
+                    let mut runs: SmallVec<[std::ops::Range<usize>; 8]> = SmallVec::new();
+                    // the runs between cut quads, then each cut quad's visible copies
+                    let uncut = |start: usize, end: usize| {
+                        visible_runs_inside(
+                            &(start..end),
+                            |i| {
+                                let quad = &scene.quads[i];
+                                quad.order >= hidden_below
+                                    && !paints_nothing(quad)
+                                    && !overlays.contains(&i)
+                                    && quad_area(quad).intersects(&frame_area)
+                            },
+                            |i| quad_area(&scene.quads[i]).intersects(&frame_area),
+                        )
+                    };
+                    let mut start = range.start;
+                    for i in range.clone() {
+                        if let Some(copies) = cut(i) {
+                            runs.extend(uncut(start, i));
+                            start = i + 1;
+                            if let Some(copies) = copies
+                                && !paints_nothing(&scene.quads[i])
+                                && !overlays.contains(&i)
+                            {
+                                runs.push(copies.clone());
+                            }
+                        }
+                    }
+                    runs.extend(uncut(start, range.end));
+                    if self.stats.is_some() {
+                        let window = self.width as f64 * self.height as f64;
+                        let mut pixels = 0.0;
+                        for run in &runs {
+                            for i in run.clone() {
+                                let quad = scene
+                                    .quads
+                                    .get(i)
+                                    .unwrap_or_else(|| &extra[i - scene.quads.len()]);
+                                pixels += Area::from_bounds(quad.bounds)
+                                    .intersect_with(&Area::from_bounds(quad.content_mask.bounds))
+                                    .intersect_with(&frame_area)
+                                    .size_f64();
+                            }
+                        }
+                        let instances: usize = runs.iter().map(|run| run.len()).sum();
+                        if let Some(stats) = &mut self.stats {
+                            stats.quad_coverage += pixels / window.max(1.0);
+                            stats.quad_instances += instances as u64;
+                        }
+                    }
+                    // Hydra patch: square, borderless, solid quads with the single-color shader
+                    let all_quads = |i: usize| {
+                        scene
+                            .quads
+                            .get(i)
+                            .unwrap_or_else(|| &extra[i - scene.quads.len()])
+                    };
+                    for run in &runs {
+                        let mut start = run.start;
+                        while start < run.end {
+                            let plain = use_plain && is_plain_quad(all_quads(start));
+                            let mut end = start + 1;
+                            while end < run.end
+                                && (use_plain && is_plain_quad(all_quads(end))) == plain
+                            {
+                                end += 1;
+                            }
+                            let instances = instance_range(&(start..end))?;
+                            if plain {
+                                self.pipelines
+                                    .quad_pipeline
+                                    .draw_plain(&self.frame_bindings()?, instances)?;
+                            } else {
+                                self.draw_quads(instances, *smoothed)?;
+                            }
+                            start = end;
+                        }
+                    }
+                    Ok(())
                 }
                 RenderCommand::Batch(PrimitiveBatch::Quads { range, smoothed }) => {
                     self.draw_quads(instance_range(range)?, *smoothed)
@@ -647,8 +1812,28 @@ impl DirectXRenderer {
                         continue;
                     }
                     let paths = &scene.paths[range.clone()];
+                    // Hydra patch: a batch with no path in the redrawn rectangle is skipped
+                    // (it costs a clear and a resolve of the window-sized MSAA target).
+                    if partial
+                        && self.isolated_depth == 0
+                        && !paths.iter().any(|path| {
+                            path.order >= hidden_below
+                                && path_area(path).intersects(&frame_area)
+                        })
+                    {
+                        continue;
+                    }
                     self.draw_paths_to_intermediate(paths, *rasterization_vertex_count)?;
                     self.draw_paths_from_intermediate(paths, *sprite_count)
+                }
+                RenderCommand::Batch(PrimitiveBatch::Underlines(range)) if cull => {
+                    visible_runs(range, |i| {
+                        let underline = &scene.underlines[i];
+                        underline.order >= hidden_below
+                            && underline_area(underline).intersects(&frame_area)
+                    })
+                    .iter()
+                    .try_for_each(|run| self.draw_underlines(instance_range(run)?))
                 }
                 RenderCommand::Batch(PrimitiveBatch::Underlines(range)) => {
                     self.draw_underlines(instance_range(range)?)
@@ -656,11 +1841,45 @@ impl DirectXRenderer {
                 RenderCommand::Batch(PrimitiveBatch::MonochromeSprites {
                     texture_id,
                     range,
+                }) if cull => visible_runs(range, |i| {
+                    let sprite = &scene.monochrome_sprites[i];
+                    sprite.order >= hidden_below
+                        && monochrome_area(sprite).intersects(&frame_area)
+                })
+                .iter()
+                .try_for_each(|run| {
+                    self.draw_monochrome_sprites(*texture_id, instance_range(run)?)
+                }),
+                RenderCommand::Batch(PrimitiveBatch::MonochromeSprites {
+                    texture_id,
+                    range,
                 }) => self.draw_monochrome_sprites(*texture_id, instance_range(range)?),
                 RenderCommand::Batch(PrimitiveBatch::SubpixelSprites {
                     texture_id,
                     range,
+                }) if cull => visible_runs(range, |i| {
+                    let sprite = &scene.subpixel_sprites[i];
+                    sprite.order >= hidden_below && subpixel_area(sprite).intersects(&frame_area)
+                })
+                .iter()
+                .try_for_each(|run| self.draw_subpixel_sprites(*texture_id, instance_range(run)?)),
+                RenderCommand::Batch(PrimitiveBatch::SubpixelSprites {
+                    texture_id,
+                    range,
                 }) => self.draw_subpixel_sprites(*texture_id, instance_range(range)?),
+                RenderCommand::Batch(PrimitiveBatch::PolychromeSprites {
+                    texture_id,
+                    range,
+                    smoothed,
+                }) if cull => visible_runs(range, |i| {
+                    let sprite = &scene.polychrome_sprites[i];
+                    sprite.order >= hidden_below
+                        && polychrome_area(sprite).intersects(&frame_area)
+                })
+                .iter()
+                .try_for_each(|run| {
+                    self.draw_polychrome_sprites(*texture_id, instance_range(run)?, *smoothed)
+                }),
                 RenderCommand::Batch(PrimitiveBatch::PolychromeSprites {
                     texture_id,
                     range,
@@ -673,10 +1892,26 @@ impl DirectXRenderer {
                 RenderCommand::Batch(PrimitiveBatch::Surfaces(range)) => {
                     self.draw_surfaces(&scene.surfaces[range.clone()])
                 }
+                // Hydra patch (measuring): `GPUI_WARP_BACKDROPS=0` leaves backdrop blurs out on
+                // WARP (the element's own background still is drawn).
+                RenderCommand::Batch(PrimitiveBatch::BackdropFilters(_)) if skip_backdrops => {
+                    Ok(())
+                }
                 RenderCommand::Batch(PrimitiveBatch::BackdropFilters(range)) => {
                     let (current_rtv, current_srv) = targets.current();
                     let result = (|| {
                         for filter in &scene.backdrop_filters[range.clone()] {
+                            // Hydra patch: one that reads nothing redrawn keeps its composite.
+                            if partial
+                                && self.isolated_depth == 0
+                                && !backdrop_input(filter).intersects(&frame_area)
+                            {
+                                continue;
+                            }
+                            // Hydra patch: one over a single flat color changes no pixel.
+                            if self.isolated_depth == 0 && reads_flat_color(scene, filter) {
+                                continue;
+                            }
                             let source = if targets.inherits_backdrop() {
                                 self.dx_snapshot_backdrop(
                                     targets.backdrop_layers().map(|(_, source)| source),
@@ -711,6 +1946,14 @@ impl DirectXRenderer {
                     boundary_index,
                     target: FilterRenderTarget::Isolated(target_index),
                 } => {
+                    if partial
+                        && self.isolated_depth == 0
+                        && !group_output(&scene.filter_boundaries[*boundary_index])
+                            .intersects(&frame_area)
+                    {
+                        skipping = 1;
+                        continue;
+                    }
                     targets.enter(
                         groups[target_index.as_usize()].clone(),
                         scene.filter_boundaries[*boundary_index].filters.is_empty(),
@@ -724,6 +1967,11 @@ impl DirectXRenderer {
 
                         ctx.OMSetRenderTargets(Some(slice::from_ref(current_rtv)), None);
                     }
+                    self.isolated_depth += 1;
+                    self.apply_scissor(&ctx);
+                    if self.software && self.isolated_depth == 1 {
+                        self.set_pass_clip(None)?;
+                    }
 
                     Ok(())
                 }
@@ -734,6 +1982,12 @@ impl DirectXRenderer {
                 } => {
                     let boundary = &scene.filter_boundaries[*boundary_index];
                     let ((_, source), (parent_rtv, _)) = targets.exit();
+                    // Hydra patch: the composite lands in the parent, under its scissor.
+                    self.isolated_depth = self.isolated_depth.saturating_sub(1);
+                    self.apply_scissor(&ctx);
+                    if self.software && self.isolated_depth == 0 {
+                        self.set_pass_clip(Some(self.frame_scissor))?;
+                    }
                     let result = self.dx_blur_and_composite(
                         &source,
                         parent_rtv,
@@ -780,14 +2034,103 @@ impl DirectXRenderer {
                     scene.surfaces.len(),
                 )
             })?;
+                if detail {
+                    let drawn = INSTANCES.swap(0, std::sync::atomic::Ordering::Relaxed);
+                    self.profile_detail(command_step(command), drawn);
+                }
+            }
+
+            targets.assert_balanced();
+            if self.software {
+                self.set_pass_clip(None)?;
+            }
+            PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.profile_mark("passes");
         }
 
-        targets.assert_balanced();
-
-        // Present the offscreen scene by blitting it into the swapchain.
-        if use_offscreen {
-            self.dx_blit(&scene_srv, &swapchain_rtv)?;
+        // Hydra patch: the swap chain's buffer gets what changed since it was last presented
+        // (the whole canvas when that isn't known).
+        let copy = self.back_buffer_rects(frame);
+        let skip_copy = warp_skip().iter().any(|kind| kind == "copy");
+        unsafe {
+            if let Some(resources) = self.resources.as_ref() {
+                ctx.RSSetState(&resources.rasterizer);
+            }
+            ctx.OMSetRenderTargets(None, None);
+            match copy {
+                _ if skip_copy => {}
+                Some(rects) => {
+                    for rect in rects {
+                        let area = D3D11_BOX {
+                            left: rect.left as u32,
+                            top: rect.top as u32,
+                            front: 0,
+                            right: rect.right as u32,
+                            bottom: rect.bottom as u32,
+                            back: 1,
+                        };
+                        ctx.CopySubresourceRegion(
+                            &swapchain,
+                            0,
+                            rect.left as u32,
+                            rect.top as u32,
+                            0,
+                            &canvas,
+                            0,
+                            Some(&area),
+                        );
+                    }
+                }
+                None => ctx.CopyResource(&swapchain, &canvas),
+            }
         }
+        // Hydra patch: the composited overlays over the copy: the canvas under each one first
+        // (this buffer may hold an older frame's overlay there), then the overlay.
+        for rect in overlay_clears {
+            let area = D3D11_BOX {
+                left: rect.left as u32,
+                top: rect.top as u32,
+                front: 0,
+                right: rect.right as u32,
+                bottom: rect.bottom as u32,
+                back: 1,
+            };
+            unsafe {
+                ctx.CopySubresourceRegion(
+                    &swapchain,
+                    0,
+                    rect.left as u32,
+                    rect.top as u32,
+                    0,
+                    &canvas,
+                    0,
+                    Some(&area),
+                );
+            }
+        }
+        if !overlays.is_empty() {
+            let resources = self.resources.as_ref().context("resources missing")?;
+            let target_view = resources.render_target_view.clone();
+            unsafe { ctx.OMSetRenderTargets(Some(slice::from_ref(&target_view)), None) };
+            self.isolated_depth = 0;
+            if self.software {
+                self.set_pass_clip(None)?;
+            }
+            for &index in overlays {
+                let quad = &scene.quads[index];
+                let Some(rect) = quad_area(quad).to_rect(self.width, self.height) else {
+                    continue;
+                };
+                self.frame_scissor = rect;
+                self.apply_scissor(&ctx);
+                self.draw_quads(
+                    instance_range(&(index..index + 1))?,
+                    quad.corner_smoothing > 0.0,
+                )?;
+            }
+            unsafe { ctx.OMSetRenderTargets(None, None) };
+        }
+        self.profile_mark("copy");
         self.active_render_target = None;
         Ok(())
     }
@@ -876,6 +2219,8 @@ impl DirectXRenderer {
         }
         self.width = width;
         self.height = height;
+        self.damage.invalidate();
+        self.presented.clear();
 
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -888,17 +2233,18 @@ impl DirectXRenderer {
         // The app might have moved to a monitor that's attached to a different graphics device.
         // When a graphics device is removed or reset, the desktop resolution often changes, resulting in a window size change.
         // But here we just return the error, because we are handling device lost scenarios elsewhere.
-        unsafe {
-            resources
-                .swap_chain
-                .ResizeBuffers(
-                    BUFFER_COUNT as u32,
-                    width,
-                    height,
-                    RENDER_TARGET_FORMAT,
-                    DXGI_SWAP_CHAIN_FLAG(0),
-                )
-                .context("Failed to resize swap chain")?;
+        if let Some(swap_chain) = resources.swap_chain.as_ref() {
+            unsafe {
+                swap_chain
+                    .ResizeBuffers(
+                        BUFFER_COUNT as u32,
+                        width,
+                        height,
+                        RENDER_TARGET_FORMAT,
+                        DXGI_SWAP_CHAIN_FLAG(0),
+                    )
+                    .context("Failed to resize swap chain")?;
+            }
         }
 
         resources.recreate_resources(devices, width, height)?;
@@ -1035,10 +2381,17 @@ impl DirectXRenderer {
             .context("path resources were not prepared")?;
         // Clear intermediate MSAA texture
         unsafe {
-            devices.device_context.ClearRenderTargetView(
-                path.msaa_view.as_ref().context("path MSAA view missing")?,
-                &[0.0; 4],
-            );
+            let view = path.msaa_view.as_ref().context("path MSAA view missing")?;
+            // Hydra patch: only the redrawn rectangle is drawn (under its scissor), so only it
+            // is cleared.
+            match devices.device_context1.as_ref() {
+                Some(ctx1) if self.isolated_depth == 0 => {
+                    ctx1.ClearView(view, &[0.0; 4], Some(&[self.frame_scissor]))
+                }
+                _ => devices
+                    .device_context
+                    .ClearRenderTargetView(view, &[0.0; 4]),
+            }
             // Set intermediate MSAA texture as render target
             devices
                 .device_context
@@ -1471,6 +2824,13 @@ impl DirectXRenderer {
             if scissor.right <= scissor.left || scissor.bottom <= scissor.top {
                 return Ok(());
             }
+            // the passes draw only over their scissor (`BlurUniforms::within`)
+            let region = [
+                scissor.left as f32,
+                scissor.top as f32,
+                scissor.right as f32,
+                scissor.bottom as f32,
+            ];
             let ctx = &self
                 .devices
                 .as_ref()
@@ -1488,7 +2848,8 @@ impl DirectXRenderer {
                     &self.pipelines.blur_blend_replace,
                     &ping.target,
                     source_srv,
-                    BlurUniforms::downsample([full_width as f32, full_height as f32], blur_size),
+                    BlurUniforms::downsample([full_width as f32, full_height as f32], blur_size)
+                        .within(region),
                     &half_vp,
                     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                     3,
@@ -1506,7 +2867,7 @@ impl DirectXRenderer {
                         &self.pipelines.blur_blend_replace,
                         target,
                         source,
-                        BlurUniforms::gaussian(axis, blur_size, kernel),
+                        BlurUniforms::gaussian(axis, blur_size, kernel).within(region),
                         &half_vp,
                         D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
                         3,
@@ -1515,7 +2876,8 @@ impl DirectXRenderer {
                 }
                 Ok(())
             })();
-            unsafe { ctx.RSSetState(&resources.rasterizer) };
+            // Hydra patch: back to the frame's scissor (or none inside a group).
+            self.apply_scissor(ctx);
             passes?;
 
             (&ping.source, blur_size)
@@ -1641,35 +3003,10 @@ impl DirectXRenderer {
         Ok(snapshot.source.clone())
     }
 
-    /// Copy the offscreen scene texture into the swapchain render target.
-    fn dx_blit(
-        &self,
-        source_srv: &Option<ID3D11ShaderResourceView>,
-        target_rtv: &Option<ID3D11RenderTargetView>,
-    ) -> Result<()> {
-        let full_vp = self
-            .resources
-            .as_ref()
-            .context("resources missing")?
-            .viewport;
-        self.dx_blur_pass(
-            &self.pipelines.blur_downsample_vertex,
-            &self.pipelines.blur_downsample_fragment,
-            &self.pipelines.blur_blend_replace,
-            target_rtv,
-            source_srv,
-            BlurUniforms::copy([self.width as f32, self.height as f32]),
-            &full_vp,
-            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-            3,
-            true,
-        )
-    }
-
     pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let desc = unsafe { devices.adapter.GetDesc1() }?;
-        let is_software_emulated = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
+        let is_software_emulated = crate::directx_devices::is_software_desc(&desc);
         let device_name = String::from_utf16_lossy(&desc.Description)
             .trim_matches(char::from(0))
             .to_string();
@@ -1735,8 +3072,25 @@ impl DirectXResources {
             )?
         };
 
+        Self::with_swap_chain(devices, Some(swap_chain), width, height)
+    }
+
+    fn new_offscreen(devices: &DirectXRendererDevices, width: u32, height: u32) -> Result<Self> {
+        Self::with_swap_chain(devices, None, width, height)
+    }
+
+    fn swap_chain(&self) -> Result<&IDXGISwapChain1> {
+        self.swap_chain.as_ref().context("no swap chain")
+    }
+
+    fn with_swap_chain(
+        devices: &DirectXRendererDevices,
+        swap_chain: Option<IDXGISwapChain1>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
         let (render_target, render_target_view, viewport) =
-            create_resources(devices, &swap_chain, width, height)?;
+            create_resources(devices, swap_chain.as_ref(), width, height)?;
         let (rasterizer, scissor_rasterizer) =
             set_rasterizer_state(&devices.device, &devices.device_context)?;
         Ok(Self {
@@ -1747,6 +3101,8 @@ impl DirectXResources {
             render_target_view,
             path: None,
             blur: None,
+            canvas: None,
+            shift_scratch: None,
             surface_views: FxHashMap::default(),
             video_textures: FxHashMap::default(),
             rendered_frames: 0,
@@ -1762,14 +3118,28 @@ impl DirectXResources {
         height: u32,
     ) -> Result<()> {
         let (render_target, render_target_view, viewport) =
-            create_resources(devices, &self.swap_chain, width, height)?;
+            create_resources(devices, self.swap_chain.as_ref(), width, height)?;
         self.render_target = Some(render_target);
         self.render_target_view = render_target_view;
         // Intermediate textures are size-dependent and recreated lazily if a later scene needs
         // them. Ordinary scenes therefore pay neither the allocation nor resize cost.
         self.path = None;
         self.blur = None;
+        self.canvas = None;
+        self.shift_scratch = None;
         self.viewport = viewport;
+        Ok(())
+    }
+
+    /// Hydra patch: the canvas the scene draws into, created at the window's size.
+    fn ensure_canvas(&mut self, device: &ID3D11Device) -> Result<()> {
+        if self.canvas.is_none() {
+            self.canvas = Some(create_color_target(
+                device,
+                self.viewport.Width as u32,
+                self.viewport.Height as u32,
+            )?);
+        }
         Ok(())
     }
 
@@ -1783,7 +3153,6 @@ impl DirectXResources {
 
         if self.blur.is_none() {
             self.blur = Some(BlurResources {
-                scene: create_color_target(device, width, height)?,
                 scratch: None,
                 snapshot: None,
                 groups: Vec::with_capacity(requirements.isolated_target_count),
@@ -1867,7 +3236,8 @@ impl DirectXRenderPipelines {
             64,
             create_blend_state(device)?,
         )?
-        .with_variant(device, ShaderModule::SmoothedQuad)?;
+        .with_variant(device, ShaderModule::SmoothedQuad)?
+        .with_plain_variant(device, ShaderModule::PlainQuad)?;
         let path_rasterization_pipeline = PipelineState::new(
             device,
             "path_rasterization_pipeline",
@@ -2040,6 +3410,8 @@ struct PipelineState<T> {
     vertex: ID3D11VertexShader,
     fragment: ID3D11PixelShader,
     variant: Option<PipelineVariant>,
+    /// Hydra patch: the quads' single-color shader (`ShaderModule::PlainQuad`).
+    plain: Option<PipelineVariant>,
     draw_constants: Dx11DrawConstantsBinding,
     buffer: ID3D11Buffer,
     buffer_size: usize,
@@ -2078,6 +3450,7 @@ impl<T> PipelineState<T> {
             vertex,
             fragment,
             variant: None,
+            plain: None,
             draw_constants,
             buffer,
             buffer_size,
@@ -2114,6 +3487,29 @@ impl<T> PipelineState<T> {
             fragment: create_fragment_shader(device, bytecode.fragment)?,
         });
         Ok(self)
+    }
+
+    /// Hydra patch: a second variant drawn with [`Self::draw_plain`].
+    fn with_plain_variant(
+        mut self,
+        device: &ID3D11Device,
+        shader_module: ShaderModule,
+    ) -> Result<Self> {
+        let variant = std::mem::take(&mut self.variant);
+        let mut with = self.with_variant(device, shader_module)?;
+        with.plain = std::mem::replace(&mut with.variant, variant);
+        Ok(with)
+    }
+
+    /// Hydra patch: `instances` with the plain variant.
+    fn draw_plain(&self, frame: &FrameBindings<'_>, instances: InstanceRange) -> Result<()> {
+        let variant = self.plain.as_ref().context("no plain variant")?;
+        let vertex_count = variant
+            .specification
+            .vertex_count
+            .fixed()
+            .with_context(|| format!("{} has no fixed vertex count", self.label))?;
+        self.draw_with_variant(frame, None, vertex_count, instances, Some(variant))
     }
 
     fn update_buffer(
@@ -2245,6 +3641,7 @@ impl<T> PipelineState<T> {
             &frame.globals.draw_constants_buffer,
             &[Dx11DrawConstants::for_instances(instances.first())],
         )?;
+        let draw_constants = [Some(frame.globals.draw_constants_buffer.clone())];
         let specification = variant
             .map(|variant| variant.specification)
             .unwrap_or(self.specification);
@@ -2256,7 +3653,6 @@ impl<T> PipelineState<T> {
                 D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP
             }
         };
-        let draw_constants = [Some(frame.globals.draw_constants_buffer.clone())];
         unsafe {
             ctx.VSSetShaderResources(DATA_REGISTER, Some(slice::from_ref(&self.view)));
             ctx.PSSetShaderResources(DATA_REGISTER, Some(slice::from_ref(&self.view)));
@@ -2290,6 +3686,8 @@ impl<T> PipelineState<T> {
             // `StartInstanceLocation` stays zero: the shader adds the base itself.
             ctx.DrawInstanced(vertex_count, instances.count(), 0, 0);
         }
+        DRAW_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        INSTANCES.fetch_add(instances.count(), std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 }
@@ -2304,6 +3702,14 @@ impl Drop for DirectXRenderer {
 }
 
 #[inline]
+/// Hydra patch: frames redraw only their damage unless `GPUI_DISABLE_DAMAGE` is set or the
+/// device can't clear a rectangle (`ClearView`, Direct3D 11.1).
+fn damage_enabled(devices: &DirectXRendererDevices) -> bool {
+    let disabled =
+        std::env::var_os(DISABLE_DAMAGE).is_some_and(|value| !value.is_empty() && value != "0");
+    !disabled && devices.device_context1.is_some()
+}
+
 fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
     Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
 }
@@ -2368,7 +3774,7 @@ fn create_swap_chain(
 #[inline]
 fn create_resources(
     devices: &DirectXRendererDevices,
-    swap_chain: &IDXGISwapChain1,
+    swap_chain: Option<&IDXGISwapChain1>,
     width: u32,
     height: u32,
 ) -> Result<(
@@ -2377,19 +3783,49 @@ fn create_resources(
     D3D11_VIEWPORT,
 )> {
     let (render_target, render_target_view) =
-        create_render_target_and_its_view(swap_chain, &devices.device)?;
+        create_render_target_and_its_view(swap_chain, &devices.device, width, height)?;
     let viewport = set_viewport(&devices.device_context, width as f32, height as f32);
     Ok((render_target, render_target_view, viewport))
 }
 
 fn create_render_target_and_its_view(
-    swap_chain: &IDXGISwapChain1,
+    swap_chain: Option<&IDXGISwapChain1>,
     device: &ID3D11Device,
+    width: u32,
+    height: u32,
 ) -> Result<(ID3D11Texture2D, Option<ID3D11RenderTargetView>)> {
-    let render_target: ID3D11Texture2D = unsafe { swap_chain.GetBuffer(0) }?;
+    let render_target: ID3D11Texture2D = match swap_chain {
+        Some(swap_chain) => unsafe { swap_chain.GetBuffer(0) }?,
+        None => create_offscreen_target(device, width, height)?,
+    };
     let mut render_target_view = None;
     unsafe { device.CreateRenderTargetView(&render_target, None, Some(&mut render_target_view))? };
     Ok((render_target, render_target_view))
+}
+
+fn create_offscreen_target(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+) -> Result<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width.max(1),
+        Height: height.max(1),
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: RENDER_TARGET_FORMAT,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let mut texture = None;
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+    texture.context("CreateTexture2D returned no texture")
 }
 
 #[inline]
@@ -2732,6 +4168,189 @@ fn update_buffer<T>(
 }
 
 /// Converts a render-plan slice into draw arguments, refusing ranges D3D11 cannot address.
+/// Hydra patch: occlusion culling of redrawn rectangles (`GPUI_OCCLUSION=0` turns it off).
+/// Hydra patch: `GPUI_OCCLUSION`: 0 off, 1 per redrawn rectangle, 2 also per tile of a large
+/// one on a software renderer (see `occlusion_pieces`).
+fn occlusion_level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        std::env::var("GPUI_OCCLUSION")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2)
+    })
+}
+
+/// Hydra patch: draw calls issued since the last `GPUI_WARP_PROFILE` frame report.
+static DRAW_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Hydra patch: redraw passes since the last `GPUI_WARP_PROFILE` frame report.
+static PASSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Hydra patch: instances drawn (`GPUI_WARP_PROFILE=2` books them per primitive kind).
+static INSTANCES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Hydra patch: a quad with a transparent background and no visible border (such as a hover
+/// tint at rest) draws nothing; on WARP its pixels would still be shaded.
+fn paints_nothing(quad: &gpui::Quad) -> bool {
+    let w = &quad.border_widths;
+    quad.background.is_transparent()
+        && (w.top.0 + w.right.0 + w.bottom.0 + w.left.0 <= 0.0
+            || quad.border_color.is_transparent())
+}
+
+/// Hydra patch: a quad the single-color shader draws exactly: a solid fill, no border, square
+/// corners, upright, its content mask unfaded.
+fn is_plain_quad(quad: &gpui::Quad) -> bool {
+    let r = &quad.corner_radii;
+    let w = &quad.border_widths;
+    quad.background.as_solid().is_some()
+        && r.top_left.0 + r.top_right.0 + r.bottom_left.0 + r.bottom_right.0 <= 0.0
+        && w.top.0 + w.right.0 + w.bottom.0 + w.left.0 <= 0.0
+        && quad.element_transform == TransformationMatrix::unit()
+        && quad.content_mask.fade_out == Default::default()
+}
+
+/// Hydra patch: `GPUI_PLAIN_QUADS=0` turns the single-color quad shader off (measuring).
+fn plain_quads_enabled() -> bool {
+    static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| !std::env::var_os("GPUI_PLAIN_QUADS").is_some_and(|v| v == "0"))
+}
+
+/// Hydra patch (measuring only): `GPUI_WARP_SKIP=quads,mono,...` (the [`command_step`] names)
+/// leaves those primitive kinds out of every frame, to weigh what each costs; `shift` and
+/// `copy` leave out a scroll's move in the canvas and the copy into the swap chain.
+fn warp_skip() -> &'static [String] {
+    static SKIP: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    SKIP.get_or_init(|| {
+        std::env::var("GPUI_WARP_SKIP")
+            .unwrap_or_default()
+            .split(',')
+            .map(|kind| kind.trim().to_string())
+            .filter(|kind| !kind.is_empty())
+            .collect()
+    })
+}
+
+/// Hydra patch (measuring): `GPUI_WARP_SHADOWS=0` leaves shadows out on WARP.
+fn warp_shadows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GPUI_WARP_SHADOWS").is_none_or(|v| v != "0"))
+}
+
+/// Hydra patch (measuring): `GPUI_WARP_BACKDROPS=0` leaves backdrop blurs out on WARP.
+fn warp_backdrops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GPUI_WARP_BACKDROPS").is_none_or(|v| v != "0"))
+}
+
+/// Hydra patch (measuring only): the `GPUI_WARP_PROFILE=2` step a render command is booked under.
+fn command_step(command: &RenderCommand) -> &'static str {
+    match command {
+        RenderCommand::Batch(PrimitiveBatch::Quads { .. }) => "quads",
+        RenderCommand::Batch(PrimitiveBatch::Shadows { .. }) => "shadows",
+        RenderCommand::Batch(PrimitiveBatch::Paths { .. }) => "paths",
+        RenderCommand::Batch(PrimitiveBatch::Underlines(_)) => "underlines",
+        RenderCommand::Batch(PrimitiveBatch::MonochromeSprites { .. }) => "mono",
+        RenderCommand::Batch(PrimitiveBatch::SubpixelSprites { .. }) => "subpixel",
+        RenderCommand::Batch(PrimitiveBatch::PolychromeSprites { .. }) => "poly",
+        RenderCommand::Batch(PrimitiveBatch::Surfaces(_)) => "surfaces",
+        RenderCommand::Batch(PrimitiveBatch::BackdropFilters(_)) => "backdrops",
+        _ => "groups",
+    }
+}
+
+/// `GPUI_DAMAGE_STATS=3` (Hydra patch): the quads layered in a redrawn rectangle — how many,
+/// how many an opaque box hides, and how many times over they cover it.
+fn report_quad_layers(scene: &Scene, target: &Area, hidden_below: gpui::DrawOrder) {
+    let target_size = target.size_f64();
+    if target_size <= 0.0 {
+        return;
+    }
+    let (mut count, mut hidden, mut cover, mut hidden_cover) = (0, 0, 0.0, 0.0);
+    let (mut rounded, mut gradient, mut faded, mut smoothed) = (0, 0, 0, 0);
+    for quad in &scene.quads {
+        let area = quad_area(quad).intersect_with(target);
+        let size = area.size_f64();
+        if size <= 0.0 {
+            continue;
+        }
+        count += 1;
+        cover += size;
+        if quad.order < hidden_below {
+            hidden += 1;
+            hidden_cover += size;
+            continue;
+        }
+        let r = &quad.corner_radii;
+        let w = &quad.border_widths;
+        if r.top_left.0 + r.top_right.0 + r.bottom_left.0 + r.bottom_right.0 > 0.0
+            || w.top.0 + w.right.0 + w.bottom.0 + w.left.0 > 0.0
+        {
+            rounded += 1;
+        }
+        if quad.background.as_solid().is_none() {
+            gradient += 1;
+        }
+        let fade = &quad.content_mask.fade_out;
+        if fade.top.0 + fade.right.0 + fade.bottom.0 + fade.left.0 > 0.0 {
+            faded += 1;
+        }
+        if quad.corner_smoothing > 0.0 {
+            smoothed += 1;
+        }
+    }
+    eprintln!(
+        "layers {:.0}x{:.0} at {:.0},{:.0}: {count} quads, {hidden} hidden; cover {:.1}x ({:.1}x hidden); drawn: {rounded} rounded/bordered, {gradient} gradient, {faded} faded, {smoothed} smoothed",
+        target.width(),
+        target.height(),
+        target.x0,
+        target.y0,
+        cover / target_size,
+        hidden_cover / target_size,
+    );
+    // `GPUI_DAMAGE_STATS=4`: each quad covering a tenth of the rectangle or more
+    if std::env::var_os("GPUI_DAMAGE_STATS").is_some_and(|v| v == "4") && target_size > 20_000.0 {
+        for quad in &scene.quads {
+            let area = quad_area(quad).intersect_with(target);
+            let share = area.size_f64() / target_size;
+            if share < 0.1 {
+                continue;
+            }
+            let b = &quad.bounds;
+            let r = &quad.corner_radii;
+            let w = &quad.border_widths;
+            eprintln!(
+                "   quad order {} {}{:.0},{:.0} {:.0}x{:.0} covers {:.0}%: bg {} radius {:.0} border {:.0} {}",
+                quad.order,
+                if quad.order < hidden_below {
+                    "(hidden) "
+                } else {
+                    ""
+                },
+                b.origin.x.0,
+                b.origin.y.0,
+                b.size.width.0,
+                b.size.height.0,
+                share * 100.0,
+                match quad.background.as_solid() {
+                    Some(color) => format!("solid a={:.2}", color.alpha),
+                    None => format!("{:?}", quad.background.kind()),
+                },
+                r.top_left
+                    .0
+                    .max(r.top_right.0)
+                    .max(r.bottom_left.0)
+                    .max(r.bottom_right.0),
+                w.top.0.max(w.right.0).max(w.bottom.0).max(w.left.0),
+                if paints_nothing(quad) {
+                    "(paints nothing)"
+                } else {
+                    ""
+                },
+            );
+        }
+    }
+}
+
 fn instance_range(range: &std::ops::Range<usize>) -> Result<InstanceRange> {
     InstanceRange::new(range.clone())
         .with_context(|| format!("batch {range:?} exceeds the D3D11 instance limit"))
@@ -2758,6 +4377,7 @@ pub(crate) mod shader_resources {
     pub(crate) enum ShaderModule {
         Quad,
         SmoothedQuad,
+        PlainQuad,
         Shadow,
         SmoothedShadow,
         Underline,
@@ -2779,6 +4399,7 @@ pub(crate) mod shader_resources {
             let label = match self {
                 Self::Quad => "quads",
                 Self::SmoothedQuad => "smoothed_quads",
+                Self::PlainQuad => "plain_quads",
                 Self::Shadow => "shadows",
                 Self::SmoothedShadow => "smoothed_shadows",
                 Self::Underline => "underlines",

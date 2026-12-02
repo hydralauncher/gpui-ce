@@ -19,6 +19,9 @@ pub(crate) struct DirectXAtlas(Mutex<DirectXAtlasState>);
 struct DirectXAtlasState {
     atlas: AtlasState<DirectXAtlasTextures>,
     glyph_cache: GlyphAtlasCache,
+    /// Hydra patch: times the atlas was cleared (device loss): the renderer's damage tracking
+    /// redraws everything when this moves.
+    removals: u64,
 }
 
 struct DirectXAtlasTextures {
@@ -27,6 +30,12 @@ struct DirectXAtlasTextures {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    /// Hydra patch: tiles removed since the renderer last asked
+    /// ([`DirectXAtlas::take_removed_tiles`]).
+    removed_tiles: Vec<AtlasTile>,
+    /// Hydra patch: picture tiles with no transparent pixel (a game cover), which hide what is
+    /// drawn under them ([`DirectXAtlas::is_opaque`]).
+    opaque_tiles: std::collections::HashSet<(AtlasTextureId, u32)>,
 }
 
 struct DirectXAtlasTexture {
@@ -47,9 +56,33 @@ impl DirectXAtlas {
                 monochrome_textures: Default::default(),
                 polychrome_textures: Default::default(),
                 subpixel_textures: Default::default(),
+                removed_tiles: Vec::new(),
+                opaque_tiles: Default::default(),
             }),
             glyph_cache: GlyphAtlasCache::default(),
+            removals: 0,
         }))
+    }
+
+    /// Hydra patch: how many times the atlas was cleared so far.
+    pub(crate) fn removals(&self) -> u64 {
+        self.0.lock().removals
+    }
+
+    /// Hydra patch: the tiles removed since the last call. A removed tile's id and texels can
+    /// come back for other pixels, so damage tracking redraws whatever draws those ids next.
+    pub(crate) fn take_removed_tiles(&self) -> Vec<AtlasTile> {
+        std::mem::take(&mut self.0.lock().atlas.backend.removed_tiles)
+    }
+
+    /// Hydra patch: whether `tile` is a picture without a transparent pixel.
+    pub(crate) fn is_opaque(&self, tile: &AtlasTile) -> bool {
+        self.0
+            .lock()
+            .atlas
+            .backend
+            .opaque_tiles
+            .contains(&(tile.texture_id, tile.tile_id.0))
     }
 
     /// Returns the view backing `id`, or `None` once every tile in it has been
@@ -71,6 +104,7 @@ impl DirectXAtlas {
         device_context: &ID3D11DeviceContext,
     ) {
         let mut lock = self.0.lock();
+        lock.removals += 1;
         lock.glyph_cache.clear();
         lock.atlas.clear(|textures| {
             textures.device = device.clone();
@@ -78,6 +112,7 @@ impl DirectXAtlas {
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
+            textures.opaque_tiles.clear();
         });
     }
 }
@@ -146,10 +181,19 @@ impl AtlasBackend for DirectXAtlasTextures {
             .texture(tile.texture_id)
             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
         texture.upload(&self.device_context, tile.bounds, bytes);
+        // Hydra patch: four bytes a pixel, alpha last
+        if matches!(kind, AtlasTextureKind::Polychrome)
+            && bytes.len() >= 4
+            && bytes.chunks_exact(4).all(|pixel| pixel[3] == 255)
+        {
+            self.opaque_tiles.insert((tile.texture_id, tile.tile_id.0));
+        }
         Ok(tile)
     }
 
     fn remove(&mut self, tile: AtlasTile) {
+        self.removed_tiles.push(tile);
+        self.opaque_tiles.remove(&(tile.texture_id, tile.tile_id.0));
         let id = tile.texture_id;
 
         let textures = match id.kind {

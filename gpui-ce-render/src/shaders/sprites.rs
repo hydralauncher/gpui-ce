@@ -211,6 +211,10 @@ pub mod polychrome_sprite {
         pub element_transform: TransformationMatrix,
     }
     storage!(group(1), binding(0), POLYCHROME_SPRITES: RuntimeArray<PolychromeSprite>);
+
+    /// Hydra patch: pixels `plain_picture_rect` stays clear of a picture's rounded corners,
+    /// past their antialiased edge.
+    pub const PLAIN_PICTURE_EDGE_MARGIN: f32 = 1.0;
     texture!(group(1), binding(1), POLYCHROME_TEXTURE: Texture2D<f32>);
     sampler!(group(1), binding(2), POLYCHROME_SAMPLER: Sampler);
 
@@ -232,11 +236,17 @@ pub mod polychrome_sprite {
         // antialiasing (the texture position runs past the tile there and is
         // clamped back in the fragment shader).
         let margin = edge_antialias_margin(sprite.element_transform);
-        let vertex = element_vertex(
-            vertex_id,
-            dilate_bounds(sprite.bounds, margin),
-            sprite.element_transform,
-        );
+        let mut drawn = dilate_bounds(sprite.bounds, margin);
+        // Hydra patch: upright, only the part inside its clip and the pass's redrawn
+        // rectangle (`visible_quad_bounds`); the texture position follows the vertices.
+        if margin == 0.0 {
+            drawn = visible_quad_bounds(
+                sprite.bounds,
+                sprite.content_mask.bounds,
+                sprite.element_transform,
+            );
+        }
+        let vertex = element_vertex(vertex_id, drawn, sprite.element_transform);
         let unit_position = (vertex.local_position - sprite.bounds.origin) / sprite.bounds.size;
         PolychromeVertexData {
             position: vertex.clip_position,
@@ -269,6 +279,43 @@ pub mod polychrome_sprite {
         )
     }
 
+    /// Hydra patch: where a picture's coverage is whole (no fade, no transform, past its
+    /// rounded corners), as (min x, min y, max x, max y) in element space; an empty
+    /// rectangle when nowhere. The fragment shader samples there without reading the
+    /// sprite (see `quad::plain_fill_rect`).
+    pub fn plain_picture_rect(sprite: PolychromeSprite) -> Vec4f {
+        if !Edges::is_zero(sprite.content_mask.fade_out)
+            || !is_linear_identity(sprite.element_transform)
+        {
+            return vec4f(1.0, 1.0, 0.0, 0.0);
+        }
+        let radii = sprite.corner_radii;
+        // half a pixel in, the edge's antialiased coverage is whole
+        let mut inset: f32 = PIXEL_ANTIALIAS_RADIUS;
+        if !Corners::is_zero(radii) {
+            inset = max(
+                max(radii.top_left, radii.top_right),
+                max(radii.bottom_right, radii.bottom_left),
+            ) + PIXEL_ANTIALIAS_RADIUS
+                + PLAIN_PICTURE_EDGE_MARGIN;
+        }
+        let start = sprite.bounds.origin + vec2f(inset, inset);
+        let end = sprite.bounds.origin + sprite.bounds.size - vec2f(inset, inset);
+        vec4f(start.x, start.y, end.x, end.y)
+    }
+
+    /// Hydra patch: the atlas rectangle `clamp_to_tile` keeps a sampling position in, as
+    /// (low x, low y, high x, high y).
+    pub fn tile_sampling_rect(tile: AtlasTile) -> Vec4f {
+        let atlas_size = texture_dimensions(POLYCHROME_TEXTURE);
+        let texture_size = vec2f(atlas_size.x as f32, atlas_size.y as f32);
+        let tile_origin = vec2f(tile.bounds.origin.x as f32, tile.bounds.origin.y as f32);
+        let tile_size = vec2f(tile.bounds.size.x as f32, tile.bounds.size.y as f32);
+        let low = (tile_origin + vec2f(0.5, 0.5)) / texture_size;
+        let high = (tile_origin + tile_size - vec2f(0.5, 0.5)) / texture_size;
+        vec4f(low.x, low.y, high.x, high.y)
+    }
+
     #[derive(Wgsl)]
     pub struct PolychromeSpriteVarying {
         #[builtin(position)]
@@ -282,6 +329,16 @@ pub mod polychrome_sprite {
         pub clip_distances: Vec4f,
         #[location(4)]
         pub local_position: Vec2f,
+        #[location(5)]
+        #[interpolate(flat)]
+        pub plain: Vec4f,
+        #[location(6)]
+        #[interpolate(flat)]
+        pub tile_rect: Vec4f,
+        /// x: opacity, y: 1 for grayscale
+        #[location(7)]
+        #[interpolate(flat)]
+        pub opacity_grayscale: Vec2f,
     }
 
     #[vertex]
@@ -297,6 +354,12 @@ pub mod polychrome_sprite {
             sprite_id: vertex.sprite_id,
             clip_distances: vertex.clip_distances,
             local_position: vertex.local_position,
+            plain: plain_picture_rect(sprite),
+            tile_rect: tile_sampling_rect(sprite.tile),
+            opacity_grayscale: vec2f(
+                sprite.opacity,
+                select(0.0, 1.0, is_enabled(sprite.grayscale)),
+            ),
         }
     }
 
@@ -304,6 +367,30 @@ pub mod polychrome_sprite {
     pub fn fragment_polychrome_sprite(input: PolychromeSpriteVarying) -> Vec4f {
         if is_clipped(input.clip_distances) {
             return transparent();
+        }
+        // Hydra patch: whole coverage, without reading the sprite (see `plain_picture_rect`).
+        let position = input.local_position;
+        let plain = input.plain;
+        if position.x >= plain.x
+            && position.y >= plain.y
+            && position.x <= plain.z
+            && position.y <= plain.w
+        {
+            let rect = input.tile_rect;
+            let sampled_at = clamp(
+                input.tile_position,
+                vec2f(rect.x, rect.y),
+                vec2f(rect.z, rect.w),
+            );
+            let sample =
+                texture_sample_level(POLYCHROME_TEXTURE, POLYCHROME_SAMPLER, sampled_at, 0.0);
+            let luma = dot(sample.rgb(), LINEAR_RGB_LUMA_WEIGHTS);
+            let color = select(
+                sample,
+                vec4f(luma, luma, luma, sample.w),
+                input.opacity_grayscale.y > 0.5,
+            );
+            return blend_color(color, input.opacity_grayscale.x);
         }
         let sprite = get!(POLYCHROME_SPRITES)[input.sprite_id as usize];
         let color = polychrome_color(sprite, input.tile_position);

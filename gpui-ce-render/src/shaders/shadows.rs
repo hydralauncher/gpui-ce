@@ -21,6 +21,9 @@ pub mod shadow {
     storage!(group(1), binding(0), SHADOWS: RuntimeArray<Shadow>);
 
     pub const SHADOW_INTEGRATION_SAMPLE_COUNT: i32 = 4;
+    /// Hydra patch: pixels `inside_element_hole` keeps clear of the element's rounded corners,
+    /// for its antialiased edge (the damage tracker's shadow holes use the same margin).
+    pub const ELEMENT_HOLE_EDGE_MARGIN: f32 = 1.5;
 
     pub fn shadow_geometry(shadow: Shadow) -> Bounds {
         if is_enabled(shadow.inset) {
@@ -47,9 +50,33 @@ pub mod shadow {
         let half_size = Bounds::half_size(shadow.bounds);
         let center_to_point = position - Bounds::center(shadow.bounds);
         let corner_radius = pick_corner_radius(center_to_point, shadow.corner_radii);
+        let integration_radius = GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * shadow.blur_radius;
+        // Hydra patch: where the blur reaches no rounded corner (beside a straight edge, the
+        // most of a shadow's ring), the box's blur is the product of two exact integrals: two
+        // error functions per axis instead of the four-sample integral below (each sample a
+        // square root, two error functions and an exponential; the costliest per-pixel work
+        // on a software renderer).
+        let reach = abs(center_to_point) + vec2f(integration_radius, integration_radius);
+        let beside_vertical_edge = reach.y <= half_size.y - corner_radius;
+        let beside_horizontal_edge = reach.x <= half_size.x - corner_radius;
+        if beside_vertical_edge || beside_horizontal_edge {
+            let scale = sqrt(0.5) / shadow.blur_radius;
+            let horizontal = approximate_error_function(
+                vec2f(
+                    center_to_point.x + half_size.x,
+                    center_to_point.x - half_size.x,
+                ) * scale,
+            );
+            let vertical = approximate_error_function(
+                vec2f(
+                    center_to_point.y + half_size.y,
+                    center_to_point.y - half_size.y,
+                ) * scale,
+            );
+            return 0.25 * (horizontal.x - horizontal.y) * (vertical.x - vertical.y);
+        }
         let vertical_minimum = center_to_point.y - half_size.y;
         let vertical_maximum = center_to_point.y + half_size.y;
-        let integration_radius = GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * shadow.blur_radius;
         let integration_start = clamp(-integration_radius, vertical_minimum, vertical_maximum);
         let integration_end = clamp(integration_radius, vertical_minimum, vertical_maximum);
         let sample_step =
@@ -71,6 +98,29 @@ pub mod shadow {
             sample_index += 1;
         }
         coverage
+    }
+
+    /// Hydra patch: whether `position` is well inside the element of an outer shadow, where
+    /// its coverage is zero (outer shadows stop at the element's border box, CSS): the
+    /// fragment skips the blur integral there, the costliest per-pixel work on a software
+    /// renderer, and draws what it would have (nothing).
+    pub fn inside_element_hole(shadow: Shadow, position: Vec2f) -> bool {
+        if is_enabled(shadow.inset) {
+            return false;
+        }
+        let radii = shadow.element_corner_radii;
+        let radius = max(
+            max(radii.top_left, radii.top_right),
+            max(radii.bottom_right, radii.bottom_left),
+        );
+        // clear of the corners (smoothing reaches past the radius) and the antialiased edge
+        let inset = radius * (1.0 + shadow.corner_smoothing) + ELEMENT_HOLE_EDGE_MARGIN;
+        let local = position - shadow.element_bounds.origin;
+        let size = shadow.element_bounds.size;
+        local.x >= inset
+            && local.y >= inset
+            && local.x <= size.x - inset
+            && local.y <= size.y - inset
     }
 
     pub fn shadow_coverage(shadow: Shadow, position: Vec2f) -> f32 {
@@ -200,7 +250,14 @@ pub mod shadow {
         shadow: Shadow,
     ) -> ShadowVertexData {
         // Hydra patch: through the element transform.
-        let vertex = element_vertex(vertex_id, shadow_geometry(shadow), shadow.element_transform);
+        // Hydra patch: only the part inside its clip and the pass's redrawn rectangle
+        // (`visible_quad_bounds`): a software rasterizer walks a primitive's whole area.
+        let drawn = visible_quad_bounds(
+            shadow_geometry(shadow),
+            shadow.content_mask.bounds,
+            shadow.element_transform,
+        );
+        let vertex = element_vertex(vertex_id, drawn, shadow.element_transform);
         ShadowVertexData {
             position: vertex.clip_position,
             paint: prepare_paint(shadow_paint(shadow)),
@@ -256,6 +313,9 @@ pub mod shadow {
             return transparent();
         }
         let shadow = get!(SHADOWS)[input.shadow_id as usize];
+        if inside_element_hole(shadow, input.local_position) {
+            return transparent();
+        }
         let color = paint_color(
             shadow_paint(shadow),
             input.local_position,
@@ -347,6 +407,9 @@ pub mod shadow {
             return transparent();
         }
         let shadow = get!(SHADOWS)[input.shadow_id as usize];
+        if inside_element_hole(shadow, input.local_position) {
+            return transparent();
+        }
         let coverage = smoothed_shadow_coverage(
             shadow,
             input.local_position,

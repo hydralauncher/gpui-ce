@@ -6,12 +6,14 @@ mod dialog;
 mod direct_manipulation;
 mod direct_write;
 mod directx_atlas;
+mod damage;
 mod directx_devices;
 mod directx_renderer;
 mod dispatcher;
 mod display;
 mod events;
 mod keyboard;
+mod offscreen;
 mod platform;
 mod system_notifications;
 mod system_settings;
@@ -38,6 +40,7 @@ pub(crate) use vsync::*;
 pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
+pub use offscreen::{DirectXOffscreenRenderer, ReadbackView};
 pub use platform::WindowsPlatform;
 
 pub(crate) use windows::Win32::Foundation::HWND;

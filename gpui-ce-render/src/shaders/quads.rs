@@ -23,6 +23,9 @@ pub mod quad {
     storage!(group(1), binding(0), QUADS: RuntimeArray<Quad>);
 
     pub const DEFINITELY_OUTSIDE_INNER_BORDER: f32 = -1.0;
+    /// Hydra patch: pixels `plain_fill_rect` stays clear of a quad's borders and corners,
+    /// past their antialiased edge.
+    pub const PLAIN_FILL_EDGE_MARGIN: f32 = 1.0;
 
     #[derive(Clone, Copy, Wgsl)]
     pub struct QuadGeometry {
@@ -515,11 +518,16 @@ pub mod quad {
     pub fn prepare_quad_vertex(vertex_id: u32, instance_id: u32, quad: Quad) -> QuadVertexData {
         // Hydra patch: through the element transform, grown for edge antialiasing.
         let margin = edge_antialias_margin(quad.element_transform);
-        let vertex = element_vertex(
-            vertex_id,
-            dilate_bounds(quad.bounds, margin),
-            quad.element_transform,
-        );
+        let mut drawn = dilate_bounds(quad.bounds, margin);
+        // Hydra patch: an upright quad is rasterized only where it can show.
+        if margin == 0.0 {
+            drawn = visible_quad_bounds(
+                quad.bounds,
+                quad.content_mask.bounds,
+                quad.element_transform,
+            );
+        }
+        let vertex = element_vertex(vertex_id, drawn, quad.element_transform);
         QuadVertexData {
             position: vertex.clip_position,
             border: prepare_paint(Paint::new(quad.border_color, quad.bounds)),
@@ -528,6 +536,37 @@ pub mod quad {
             fill: prepare_paint(Paint::new(quad.background, quad.bounds)),
             local_position: vertex.local_position,
         }
+    }
+
+    /// Hydra patch: where every pixel of a quad is its plain fill (a solid background, no
+    /// fade, no transform, past its borders and rounded corners), as (min x, min y, max x,
+    /// max y) in element space; an empty rectangle when nowhere. The fragment shader returns
+    /// the fill there without reading the quad: on WARP (Direct3D on the CPU) those reads,
+    /// dozens per pixel, cost more than the rest of a pixel's work.
+    pub fn plain_fill_rect(quad: Quad) -> Vec4f {
+        if quad.background.tag != BackgroundTag::Solid
+            || !Edges::is_zero(quad.content_mask.fade_out)
+            || !is_linear_identity(quad.element_transform)
+        {
+            return vec4f(1.0, 1.0, 0.0, 0.0);
+        }
+        let widths = quad.border_widths;
+        let radii = quad.corner_radii;
+        let mut inset: f32 = 0.0;
+        if !Edges::is_zero(widths) || !Corners::is_zero(radii) {
+            let border = max(
+                max(widths.top, widths.right),
+                max(widths.bottom, widths.left),
+            );
+            let radius = max(
+                max(radii.top_left, radii.top_right),
+                max(radii.bottom_right, radii.bottom_left),
+            );
+            inset = max(border, radius) + PIXEL_ANTIALIAS_RADIUS + PLAIN_FILL_EDGE_MARGIN;
+        }
+        let start = quad.bounds.origin + vec2f(inset, inset);
+        let end = quad.bounds.origin + quad.bounds.size - vec2f(inset, inset);
+        vec4f(start.x, start.y, end.x, end.y)
     }
 
     #[derive(Wgsl)]
@@ -559,6 +598,9 @@ pub mod quad {
         pub border_color1: Vec4f,
         #[location(8)]
         pub local_position: Vec2f,
+        #[location(9)]
+        #[interpolate(flat)]
+        pub plain_fill: Vec4f,
     }
 
     #[vertex]
@@ -579,6 +621,7 @@ pub mod quad {
             border_color0: vertex.border.color0,
             border_color1: vertex.border.color1,
             local_position: vertex.local_position,
+            plain_fill: plain_fill_rect(quad),
         }
     }
 
@@ -586,6 +629,17 @@ pub mod quad {
     pub fn fragment_quad(input: QuadVarying) -> Vec4f {
         if is_clipped(input.clip_distances) {
             return transparent();
+        }
+
+        // Hydra patch: the plain fill, without reading the quad (see `plain_fill_rect`).
+        let position = input.local_position;
+        let plain = input.plain_fill;
+        if position.x >= plain.x
+            && position.y >= plain.y
+            && position.x <= plain.z
+            && position.y <= plain.w
+        {
+            return blend_color(input.fill_solid, 1.0);
         }
         let quad = get!(QUADS)[input.quad_id as usize];
         let fade = ContentMask::alpha(quad.content_mask, input.local_position);
@@ -628,6 +682,41 @@ pub mod quad {
             );
         }
         blend_color(color, antialiased_coverage(distances.outer) * fade)
+    }
+
+    /// Hydra patch: a square, borderless, solid, unfaded, upright quad: one color over the part of
+    /// it that can show. A software renderer pays for every input a pixel shader interpolates;
+    /// this one has a single flat color.
+    #[derive(Wgsl)]
+    pub struct PlainQuadVarying {
+        #[builtin(position)]
+        pub position: Vec4f,
+        #[location(0)]
+        #[interpolate(flat)]
+        pub color: Vec4f,
+    }
+
+    #[vertex]
+    pub fn vertex_plain_quad(
+        #[builtin(vertex_index)] vertex_id: u32,
+        #[builtin(instance_index)] instance_id: u32,
+    ) -> PlainQuadVarying {
+        let quad = get!(QUADS)[instance_id as usize];
+        let drawn = visible_quad_bounds(
+            quad.bounds,
+            quad.content_mask.bounds,
+            quad.element_transform,
+        );
+        let vertex = element_vertex(vertex_id, drawn, quad.element_transform);
+        PlainQuadVarying {
+            position: vertex.clip_position,
+            color: blend_color(hsla_to_rgba(quad.background.solid), 1.0),
+        }
+    }
+
+    #[fragment]
+    pub fn fragment_plain_quad(input: PlainQuadVarying) -> Vec4f {
+        input.color
     }
 
     #[derive(Wgsl)]

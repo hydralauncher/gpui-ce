@@ -1410,6 +1410,21 @@ impl WindowsWindowInner {
         });
 
         self.state.callbacks.request_frame.set(Some(request_frame));
+        // Hydra patch: a new window cloaked until its first frame is presented
+        // (`util::set_window_cloaked`) appears now, or once its deadline has passed.
+        if let Some(deadline) = self.state.cloaked_until.get()
+            && (self.state.renderer.borrow().has_presented()
+                || std::time::Instant::now() >= deadline)
+        {
+            self.state.cloaked_until.set(None);
+            set_window_cloaked(handle, false);
+            if std::env::var_os("GPUI_STARTUP_STATS").is_some_and(|v| v != "0") {
+                eprintln!(
+                    "startup: window uncloaked at {:.0} ms",
+                    crate::directx_renderer::ms_since_process_start()
+                );
+            }
+        }
         self.update_ime_enabled(handle);
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
 

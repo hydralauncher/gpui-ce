@@ -1,5 +1,23 @@
 use std::sync::Arc;
 
+#[cfg(feature = "offscreen-renderer")]
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+/// How long a readback waits for the GPU before it gives up, in milliseconds.
+#[cfg(feature = "offscreen-renderer")]
+const READBACK_TIMEOUT_MS: u64 = 250;
+#[cfg(feature = "offscreen-renderer")]
+const READBACK_TIMEOUT: Duration = Duration::from_millis(READBACK_TIMEOUT_MS);
+
+#[cfg(feature = "offscreen-renderer")]
+struct PendingReadback {
+    ready: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+    requested_at: Instant,
+}
+
 use gpui::{DevicePixels, Scene, Size};
 
 use crate::{WgpuAtlas, WgpuContext};
@@ -78,21 +96,12 @@ impl WgpuRenderer {
         }
     }
 
+    #[cfg(feature = "test-support")]
     fn read_offscreen_target(
         &self,
         target: &OffscreenTarget,
         submission: wgpu::SubmissionIndex,
     ) -> anyhow::Result<image::RgbaImage> {
-        let width = target.size.width.0 as u32;
-        let height = target.size.height.0 as u32;
-        let bytes_per_row = width * 4;
-        let output_len = (bytes_per_row as usize)
-            .checked_mul(height as usize)
-            .ok_or_else(|| anyhow::anyhow!("offscreen image size overflowed host memory"))?;
-        let mut pixels = Vec::new();
-        pixels.try_reserve_exact(output_len).map_err(|error| {
-            anyhow::anyhow!("failed to allocate offscreen image pixels: {error}")
-        })?;
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         target
             .readback
@@ -112,6 +121,21 @@ impl WgpuRenderer {
             .map_err(|error| anyhow::anyhow!("offscreen readback callback dropped: {error}"))?
             .map_err(|error| anyhow::anyhow!("failed to map offscreen readback: {error}"))?;
 
+        self.copy_offscreen_target(target)
+    }
+
+    fn copy_offscreen_target(&self, target: &OffscreenTarget) -> anyhow::Result<image::RgbaImage> {
+        let width = target.size.width.0 as u32;
+        let height = target.size.height.0 as u32;
+        let bytes_per_row = width * 4;
+        let output_len = (bytes_per_row as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| anyhow::anyhow!("offscreen image size overflowed host memory"))?;
+        let mut pixels = Vec::new();
+        if let Err(error) = pixels.try_reserve_exact(output_len) {
+            target.readback.unmap();
+            anyhow::bail!("failed to allocate offscreen image pixels: {error}");
+        }
         let mapped = target.readback.slice(..).get_mapped_range();
         for row in mapped.chunks_exact(target.padded_bytes_per_row as usize) {
             pixels.extend_from_slice(&row[..bytes_per_row as usize]);
@@ -128,6 +152,7 @@ impl WgpuRenderer {
     }
 
     /// Renders through the normal scene path and reads back without presenting.
+    #[cfg(feature = "test-support")]
     pub fn render_to_image(&mut self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
         let target = self.create_offscreen_target();
         let submission = self
@@ -153,6 +178,8 @@ impl OffscreenTarget {
 pub struct WgpuHeadlessRenderer {
     renderer: WgpuRenderer,
     target: Option<OffscreenTarget>,
+    #[cfg(feature = "offscreen-renderer")]
+    pending: Option<PendingReadback>,
 }
 
 impl WgpuHeadlessRenderer {
@@ -173,6 +200,8 @@ impl WgpuHeadlessRenderer {
         Ok(Self {
             renderer,
             target: None,
+            #[cfg(feature = "offscreen-renderer")]
+            pending: None,
         })
     }
 
@@ -194,6 +223,7 @@ impl WgpuHeadlessRenderer {
     }
 
     /// Renders through the normal submission path and waits for that work to finish.
+    #[cfg(feature = "test-support")]
     pub fn render_scene_and_wait(
         &mut self,
         scene: &Scene,
@@ -216,6 +246,80 @@ impl WgpuHeadlessRenderer {
     }
 }
 
+#[cfg(feature = "offscreen-renderer")]
+impl WgpuHeadlessRenderer {
+    pub fn new_transparent() -> anyhow::Result<Self> {
+        let mut renderer = Self::new()?;
+        // (rebuilds the pipelines too: they blend for the target's alpha mode)
+        renderer.renderer.update_transparency(true);
+        Ok(renderer)
+    }
+
+    pub fn read_pending(&mut self) -> anyhow::Result<Option<image::RgbaImage>> {
+        let Some(pending) = self.pending.as_ref() else {
+            return Ok(None);
+        };
+        let target = self
+            .target
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing readback target"))?;
+        if let Err(error) = self.renderer.resources().device.poll(wgpu::PollType::Poll) {
+            target.readback.unmap();
+            self.pending = None;
+            return Err(error.into());
+        }
+        match pending.ready.try_recv() {
+            Ok(Ok(())) => {
+                self.pending = None;
+                self.renderer.copy_offscreen_target(target).map(Some)
+            }
+            Err(mpsc::TryRecvError::Empty) if pending.requested_at.elapsed() < READBACK_TIMEOUT => {
+                Ok(None)
+            }
+            result => {
+                target.readback.unmap();
+                self.pending = None;
+                anyhow::bail!("offscreen readback did not complete: {result:?}");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "offscreen-renderer")]
+impl gpui::OffscreenRenderer for WgpuHeadlessRenderer {
+    fn draw(&mut self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.pending.is_none(),
+            "offscreen readback is still pending"
+        );
+        self.ensure_target(size)?;
+        let target = self
+            .target
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing readback target"))?;
+        self.renderer
+            .render_to_view_with_readback(scene, &target.view, target.readback_copy())
+            .ok_or_else(|| anyhow::anyhow!("failed to render offscreen scene"))?;
+        let (sender, ready) = mpsc::sync_channel(1);
+        target
+            .readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        self.pending = Some(PendingReadback {
+            ready,
+            requested_at: Instant::now(),
+        });
+        Ok(())
+    }
+
+    fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
+        self.renderer.sprite_atlas().clone()
+    }
+}
+
+#[cfg(feature = "test-support")]
 impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
     fn render_scene_to_image(
         &mut self,

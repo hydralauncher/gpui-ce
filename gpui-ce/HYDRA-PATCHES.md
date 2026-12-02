@@ -428,6 +428,19 @@ Patches (element transforms and edge masks, see above):
   its grown edge gets distance-based coverage. Paths, surfaces and blur
   passes are unchanged (the scene transforms them on the CPU).
 - `src/shaders/host.rs`: `ContentMask` conversion with `fade_start`.
+- (2026-12-01, for WARP; see gpui_ce_windows) `src/shaders/common.rs`:
+  `GlobalUniforms::pass_clip` (the rectangle the current pass redraws, all
+  zeros for none; the wgpu renderer leaves it zero) and `visible_quad_bounds`
+  (an upright element's bounds clamped to its content mask and that
+  rectangle). `src/shaders/quads.rs`: the quad vertex shader emits only that
+  part; `plain_fill_rect` gives the fragment shader the part of a quad that
+  is its plain fill, returned without reading the quad (a solid, unfaded,
+  upright quad past its borders and corners); `vertex_plain_quad` /
+  `fragment_plain_quad` (`PLAIN_QUADS` in `src/shaders/interface.rs` and
+  `build.rs`): one flat color. `src/shaders/sprites.rs`: the same plain path
+  for pictures (`plain_picture_rect`, `tile_sampling_rect`, opacity and
+  grayscale as flat varyings). Each gives the same pixels as the full
+  shader.
 
 Checked with `tools/render-check` (DirectX, a hidden window rendered to a
 PNG with pixel checks) and `HYDRA_DEV_TRANSFORMS=1` in the app (Linux under
@@ -481,6 +494,19 @@ carried for inset shadows). CSS clips an outer `box-shadow` to outside the
 border box; GPUI filled it under the element too, so a translucent element
 with a shadow looked opaque (the profile's "Upload banner" button,
 rgba(0,0,0,.3) over a 0.8 black shadow). Opaque elements look the same.
+
+### Blurred shadows beside a straight edge in closed form (2026-12-02)
+
+`src/shaders/shadows.rs` (`blurred_shadow_coverage`): where the blur reaches
+no rounded corner (the pixel is 3 sigma plus the corner radius inside the
+box along one axis: beside a straight edge, most of a shadow's ring), the
+coverage is the product of the box's two exact Gaussian integrals, two error
+functions per axis. The four-sample integral over the other axis (each
+sample a square root, two error functions and an exponential) still runs
+near the corners. That integral was the costliest per-pixel work on WARP: a
+scrolled library frame draws about 80 card shadows. Captures of the library,
+catalogue, game page and settings match the previous build to within 1 per
+channel.
 
 ## gpui_ce_elements 0.3.0 (`../gpui-ce-elements`)
 
@@ -549,6 +575,209 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
   clamped sampler (the shared one wraps): a tap past an edge read the
   opposite edge, stale under the scissor, and a video's frame bled its
   opposite edge into a 1px border.
+- `src/damage.rs`, `src/directx_renderer.rs`, `src/directx_atlas.rs`
+  (2026-11-30): frames redraw only what changed. The scene draws into a
+  canvas texture that keeps the last frame. Each frame, every 64 px tile of
+  the window gets a hash of the primitives that can paint in it, in draw
+  order (draw-order numbers left out, so one inserted element doesn't change
+  everything after it). The tiles that differ from the last frame make the
+  damage, gathered into at most 10 rectangles (more than 80% of the window
+  draws it whole):
+  - the canvas is cleared there (`ClearView`), and the scene draws once per
+    rectangle under its scissor. Each rectangle submits only the quads,
+    sprites, underlines and path batches whose box touches it
+    (`visible_runs`), and leaves out what an opaque solid quad drawn later
+    covers there (`occluding_order`: the last such quad whose uniform fill
+    covers the whole rectangle hides everything drawn before it). A vector
+    path batch outside the rectangle is skipped: it costs a clear and a
+    resolve of a window-sized MSAA target;
+  - an isolated group (filter, opacity, mask, transform) is hashed as one
+    unit over the box it composites into, and skipped whole when that box
+    is outside the rectangle. Its children draw unscissored into its target;
+  - a backdrop filter whose input (its box plus the blur's reach) touches the
+    damage adds that input, so what it reads is drawn again in order. One
+    that touches nothing redrawn is skipped. Since 2026-12-02 the inputs are
+    checked against the merged rectangles too (a merge can reach into an
+    input), until no input is left half drawn. A group holding a backdrop
+    filter redraws the whole window when damaged anywhere it draws or its
+    filter reads (until 2026-12-02 only where it draws);
+  - an inset shadow is hashed over its element, where the shader draws it
+    (until 2026-12-02 over its spread box, which a large inset spread or
+    offset keeps away from the element's edges);
+  - surfaces (video) are damaged every frame;
+  - a sprite drawing an atlas tile removed since the last frame is damaged
+    (a removed tile's id can come back for other pixels); clearing the atlas
+    (device loss) redraws everything;
+  - a scroll is shifted, not redrawn. When most primitives that moved, moved
+    by one whole-pixel distance inside one clip that stayed put (and more of
+    the clip moved than stayed, by area since 2026-12-01: by count, a still
+    column of text beside the scrolled one outvoted its cards glyph by glyph;
+    a solid fill or a shadow that stayed counts only what a shift redraws of
+    it), that clip's pixels move in the canvas
+    (one overlapping `CopySubresourceRegion1` where the device reports
+    `CopyWithOverlap`, as WARP does; else two copies through a scratch
+    texture). When no clip stayed
+    put (a header collapsing above the list moves and grows the list's clip
+    in the same frame), the region where the old and new clips overlap moves
+    instead, as long as most moved primitives agree on it; a clip that only
+    rode along with the scroll (a card's own clip) is never the region, but
+    since 2026-12-01 what moved inside it votes for the smallest clip that
+    stayed put around it (a profile page of cards clipped to their rounded
+    corners had too few primitives straight under the page's clip on one
+    frame in five, and those frames redrew half the window). Then only these are
+    drawn: the strip scrolled into view; anything that didn't just move
+    (fixed overlays, scrollbars, changed items) where it is and where its
+    old pixels moved; for a solid fill that stayed put (a panel), only its
+    corners and borders. A primitive matches its last frame's self by
+    everything but its vertical position and clip (transformed and rotated
+    ones never match; a vector path by its vertices from its box's top, since
+    2026-12-01: until then every path in a scrolled region was drawn again
+    where it was and where it had been); a clip that fades turns the shift
+    off. A moved primitive now drawn after an overlapping one it was drawn
+    before is drawn again (since 2026-12-02: the shifted pixels kept the old
+    stacking). A backdrop filter over the
+    region doesn't (it did until 2026-12-01): it moves with the content when
+    all it reads lies in the shifted pixels (the blurred pixels moved too),
+    and is otherwise drawn again where it is and where its old pixels went,
+    with everything it reads, before it blurs that again (what a blur reads
+    is its box and three times the blur radius around it, plus a few pixels for
+    the downsample and the bilinear samples; until 2026-12-01 it was taken
+    three times that wide, so a column of frosted badges a row apart read each
+    other and all of them were blurred again whenever one was). An outer shadow
+    that stayed put is drawn again only outside its element (it paints
+    nothing inside): a settings panel's shadow reached over the whole page;
+  - the canvas is copied into the swap chain's buffer: only what changed
+    since that buffer was last presented (this frame's rectangles and the
+    previous presents'), the whole canvas when that's unknown or too much.
+    `Present1` passes the rectangles (and the shifted region) as dirty
+    rectangles, so DWM composes only those. A frame with no damage isn't
+    drawn or presented.
+
+  A hover used to redraw and recompose the whole window. Resizes, device
+  loss, a failed draw and a background change redraw everything.
+  `GPUI_DISABLE_DAMAGE=1` turns it off (every frame whole), to tell a
+  damage artifact from anything else. `GPUI_DAMAGE_STATS=1` prints, every
+  2 seconds, the frames drawn (whole, partial and why), skipped, the share
+  of the window redrawn and the draw + present time; `=2` also each frame's
+  rectangles and scene counts, `=3` the quads layered in each redrawn
+  rectangle (how many, how many hidden, how many times over they cover it).
+  `GPUI_OCCLUSION=0` turns the occlusion culling off.
+- `src/directx_devices.rs`, `src/directx_renderer.rs`, `src/damage.rs`,
+  `src/platform.rs` (2026-11-30): WARP, Direct3D 11 on the CPU. A PC whose GPU has no
+  Direct3D 11 driver (an i3-2100's HD 2000 tops out at 10.1) gets
+  "Microsoft Basic Render Driver", and every frame was drawn on the CPU:
+  users saw 98% CPU and "Not Responding". WARP is recognized by
+  `DXGI_ADAPTER_FLAG_SOFTWARE` or by Microsoft's vendor id with the Basic
+  Render Driver's device id (0x1414, 0x8c): on a PC (or VM) without a
+  Direct3D 11 GPU, DXGI lists WARP without the flag, which only a device
+  created with `D3D_DRIVER_TYPE_WARP` gets (`is_software_desc`; checked
+  in a Hyper-V VM with no GPU). On WARP:
+  - shadows and backdrop blurs are drawn as on a GPU (until 2026-12-01 they
+    were left out); the passes below keep them cheap. `GPUI_WARP_SHADOWS=0`
+    and `GPUI_WARP_BACKDROPS=0` (measuring) leave them out again;
+  - a redrawn rectangle is cut into 128 px tiles, each with the opaque box
+    that hides what is under it there, neighbors with the same one merged
+    (`occlusion_pieces`): a scrolled-in strip spans several cards and no
+    single box covers it, but each card hides the page and panel
+    backgrounds under its part. WARP shades every layer of every pixel, and
+    a game page stacks about four. Not done where a vector path, an
+    isolated group or a backdrop filter is (each piece would pay for it
+    again);
+  - the vsync thread redraws windows at most 30 times a second, whatever the
+    display's refresh rate (20 until 2026-12-01, when a scroll's frames got
+    cheap enough for Hydra Neo to animate it there too); `GPUI_SOFTWARE_FPS`
+    (measuring) sets another rate;
+  - `GPUI_FORCE_WARP=1` picks WARP even with a GPU, to reproduce it;
+  - when no listed adapter takes Direct3D 11, WARP is created by driver
+    type, with its own adapter's factory (GPUI failed to start instead if
+    WARP wasn't listed);
+  - (2026-12-01) upright quads are rasterized only inside their content
+    mask and the pass's rectangle: `set_pass_clip` writes each pass's
+    rectangle into `GlobalUniforms::pass_clip` and the quad vertex shader
+    clamps the rectangle it emits to it (`visible_quad_bounds`, render crate).
+    WARP walked a primitive's whole area before applying the scissor, so a
+    scrolled page's background thousands of pixels tall cost its full size
+    in every redrawn strip. Isolated groups draw without the clip;
+  - (2026-12-01) per pass, the parts of quads that opaque boxes drawn after
+    them hide are left out (`quad_cuts`): copies of such a quad, each with its
+    content mask narrowed to a visible piece, are appended to the quad
+    buffer and drawn in its place. Occluders are opaque solid quads (a
+    square, borderless one hides exactly its bounds; others inside their
+    corners and borders) and pictures whose atlas tile has no transparent
+    pixel (`DirectXAtlas::is_opaque`, decided when the tile is uploaded),
+    drawn upright, unfaded and fully opaque. Gradients don't occlude: their
+    dither adds noise to the alpha, so what is under them shows by a level
+    or two. A bordered quad with a transparent fill draws only its border
+    bands; a solid quad with rounded corners or borders draws its interior as
+    a square, borderless copy, which the single-color shader takes. Quads
+    that paint nothing are skipped, and a run of drawn quads never spans a
+    left-out one inside the pass. On the catalogue's scroll in a 4-core
+    Hyper-V VM capped like an i3-2100, Neo's CPU went from about 205% of one
+    core to about 22% (Discord Phoenix, also GPUI on WARP, scrolling a text
+    channel: about 35%), pixel for pixel the same picture;
+  - square, borderless, solid quads use the single-color shader
+    (`PLAIN_QUADS`, a variant of the quad pipeline: one flat color, nothing
+    else interpolated); `GPUI_PLAIN_QUADS=0` turns it off;
+  - (2026-12-01) shadows get the same per-pass cuts (`shadow_cuts`): the parts
+    under opaque boxes drawn after them and under their own element (an outer
+    shadow stops at its border box, so a card's shadow is mostly hidden by the
+    card and the cards drawn after it) are left out, the rest drawn as copies
+    with narrowed content masks. Shadows that reach no redrawn rectangle, or
+    sit under its hiding box, aren't drawn at all (every pass drew every shadow
+    before). Their vertex shader clamps them to their clip and the pass's
+    rectangle like quads, and the fragment shader returns at once well inside
+    the element (`inside_element_hole`), where the blur integral is zero
+    anyway. Upright pictures are clamped the same way. On the library's
+    scroll in the VM, shadows went from about 70% of one core to about 50%,
+    the same pixels;
+  - (2026-12-01) a blur's downsample and gaussian passes draw only over the
+    region the composite reads (`BlurUniforms::within`: the full-target
+    triangle mapped onto that region, the same texture coordinates there);
+    they were scissored to it, but WARP walked the whole half-resolution
+    target three times per blur, a 43 px badge as much as a modal;
+  - (2026-12-01) a backdrop filter that reads one flat color (all it reads
+    lies in the plain fill of an opaque solid quad drawn before it, with
+    nothing between them there: a frosted badge on a panel) is left out, by
+    the renderer and the damage tracker alike (`reads_flat_color`): a blur of
+    one color is that color.
+
+  Composited overlays (2026-12-01): `Window::paint_composited_overlay(f)`
+  marks the quads `f` paints (`Quad::padding` is 1) as a translucent overlay
+  fixed over content that moves under it (the fade at the top of a scrolled
+  list). On WARP, while nothing but overlays is drawn above them where they
+  paint and they sit upright, unfaded and outside isolated groups
+  (`damage::composited_overlays`), they stay out of the canvas and out of the
+  damage hashes, and are drawn over each presented frame instead: the canvas
+  under them is copied into the swap chain's buffer again (where they are and
+  where the last frame drew them) and they are drawn there, their rectangles
+  added to the presented dirty ones. A scroll then shifts the canvas under
+  them instead of redrawing all the content under them every frame. A frame
+  whose only change is an overlay (a fade tweening) draws nothing into the
+  canvas. When marked quads stay but stop qualifying (a menu opens over
+  them), or start qualifying, everything is redrawn once; when they come or
+  go, nothing is (the canvas never held them). Other renderers, and WARP with
+  damage tracking off, draw them in place like any quad. On the library in the
+  VM, the 42 px fade under the title bar was most of each scroll frame's work.
+
+  Measuring (all off by default): `GPUI_WARP_PROFILE=1` waits for the device
+  after each step of a frame and prints the steps' times every 2 seconds
+  (`=2` per render command kind, with instance counts); `GPUI_WARP_SKIP=`
+  `quads,mono,...` leaves those primitive kinds out, and `shift` / `copy` the
+  scroll's move in the canvas / the copy into the swap chain (wrong picture,
+  to weigh them); `GPUI_D3D_FLAGS=0x8` creates the device with
+  `D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS` (WARP on one
+  thread: about a quarter less CPU in the VM, slower large redraws);
+  `GPUI_DAMAGE_STATS=1` also reports the quad pixels rasterized per redrawn
+  pixel and the quad instances per frame, `=4` the quads covering a tenth of
+  each redrawn rectangle or more; `GPUI_STARTUP_STATS=1` prints, in
+  milliseconds since the process started, when the Direct3D device and each
+  window's renderer were ready (with the pipelines' share), when each window
+  was created or shown and uncloaked, and when the first three frames
+  entered the renderer, were submitted and were finished by the device.
+
+  The app sees it in `GpuSpecs::is_software_emulated` (Hydra Neo also
+  reduces motion, ends its CSS transitions at once, stops autoplaying video
+  and rounds scroll offsets to whole device pixels there, so scrolls shift).
 
 ## gpui_ce_wgpu 0.3.0 (`../gpui-ce-wgpu`)
 
@@ -579,6 +808,19 @@ vendor/gpui-ce-wgpu.hydra.patch`; run from the crate's folder,
 With these, `Window::with_element_mask_group` and
 `with_element_transform_group` fall back only on macOS (crates.io's Metal
 renderer).
+
+## Hover follows the wheel after a pause (opt-in)
+
+`src/window.rs` (2026-11-30): `gpui::set_hover_delay_after_scroll(delay)`. A
+drawn frame tells the pointer observers (`on_hover` regions) that layout
+moved under the pointer, and each change they react to asks for another
+frame. While the wheel turns, every scrolled frame changed what was under
+the pointer, so each notch drew twice. With a delay set, a frame drawn less
+than that after the last wheel event leaves the observers alone and a timer
+refreshes the window once the delay is over, so hover catches up in one
+frame. Element `.hover()` styles, which resolve while drawing, are
+unaffected. Default zero (off); Hydra Neo sets 150 ms on software
+rendering.
 
 ## Window control areas survive a cached view's paint reuse
 
@@ -821,6 +1063,18 @@ it. With the option set, the given bounds are kept and the window, created
 without `WS_VISIBLE`, is shown once with `SetWindowPos` (`SWP_SHOWWINDOW`,
 plus `SWP_NOACTIVATE` when it doesn't take the focus) already at them.
 Default off; every other window keeps GPUI's check.
+
+## Windows appear with their first frame (Windows)
+
+`../gpui-ce-windows/src/window.rs` (`WindowsWindow::new`),
+`../gpui-ce-windows/src/events.rs` (`draw_window`) and
+`../gpui-ce-windows/src/util.rs` (`set_window_cloaked`): a window opened
+shown is cloaked first (`DWMWA_CLOAK`). Windows treats it as visible, so it
+gets `WM_PAINT` and draws, but the desktop doesn't show it. It is uncloaked
+once its renderer has presented a frame (`DirectXRenderer::has_presented`),
+or after 3 seconds whatever happened. It appeared empty before, until the
+first frame was drawn: about 0.1 s on a GPU, about a second on WARP in a
+slow VM. `GPUI_FIRST_PAINT_CLOAK=0` shows windows at once again.
 
 ## gpui_ce_parley 0.3.0 (`../gpui-ce-parley`)
 
