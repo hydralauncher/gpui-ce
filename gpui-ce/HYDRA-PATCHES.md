@@ -495,6 +495,19 @@ border box; GPUI filled it under the element too, so a translucent element
 with a shadow looked opaque (the profile's "Upload banner" button,
 rgba(0,0,0,.3) over a 0.8 black shadow). Opaque elements look the same.
 
+### Blurred shadows beside a straight edge in closed form (2026-12-02)
+
+`src/shaders/shadows.rs` (`blurred_shadow_coverage`): where the blur reaches
+no rounded corner (the pixel is 3 sigma plus the corner radius inside the
+box along one axis: beside a straight edge, most of a shadow's ring), the
+coverage is the product of the box's two exact Gaussian integrals, two error
+functions per axis. The four-sample integral over the other axis (each
+sample a square root, two error functions and an exponential) still runs
+near the corners. That integral was the costliest per-pixel work on WARP: a
+scrolled library frame draws about 80 card shadows. Captures of the library,
+catalogue, game page and settings match the previous build to within 1 per
+channel.
+
 ## gpui_ce_elements 0.3.0 (`../gpui-ce-elements`)
 
 The crates.io release's `src`, with a Cargo.toml without the example and
@@ -741,8 +754,9 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
   Measuring (all off by default): `GPUI_WARP_PROFILE=1` waits for the device
   after each step of a frame and prints the steps' times every 2 seconds
   (`=2` per render command kind, with instance counts); `GPUI_WARP_SKIP=`
-  `quads,mono,...` leaves those primitive kinds out (wrong picture, to weigh
-  them); `GPUI_D3D_FLAGS=0x8` creates the device with
+  `quads,mono,...` leaves those primitive kinds out, and `shift` / `copy` the
+  scroll's move in the canvas / the copy into the swap chain (wrong picture,
+  to weigh them); `GPUI_D3D_FLAGS=0x8` creates the device with
   `D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS` (WARP on one
   thread: about a quarter less CPU in the VM, slower large redraws);
   `GPUI_DAMAGE_STATS=1` also reports the quad pixels rasterized per redrawn

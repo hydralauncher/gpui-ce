@@ -1375,7 +1375,9 @@ impl DirectXRenderer {
             .and_then(|devices| devices.device_context1.clone());
 
         // A scroll: the region's last pixels move first.
-        if let Some(shift) = frame.and_then(|frame| frame.shift) {
+        if let Some(shift) = frame.and_then(|frame| frame.shift)
+            && !warp_skip().iter().any(|kind| kind == "shift")
+        {
             self.shift_canvas(&ctx, &canvas, shift)?;
         }
         self.profile_mark("shift");
@@ -1970,12 +1972,14 @@ impl DirectXRenderer {
         // Hydra patch: the swap chain's buffer gets what changed since it was last presented
         // (the whole canvas when that isn't known).
         let copy = self.back_buffer_rects(frame);
+        let skip_copy = warp_skip().iter().any(|kind| kind == "copy");
         unsafe {
             if let Some(resources) = self.resources.as_ref() {
                 ctx.RSSetState(&resources.rasterizer);
             }
             ctx.OMSetRenderTargets(None, None);
             match copy {
+                _ if skip_copy => {}
                 Some(rects) => {
                     for rect in rects {
                         let area = D3D11_BOX {
@@ -4085,7 +4089,8 @@ fn plain_quads_enabled() -> bool {
 }
 
 /// Hydra patch (measuring only): `GPUI_WARP_SKIP=quads,mono,...` (the [`command_step`] names)
-/// leaves those primitive kinds out of every frame, to weigh what each costs.
+/// leaves those primitive kinds out of every frame, to weigh what each costs; `shift` and
+/// `copy` leave out a scroll's move in the canvas and the copy into the swap chain.
 fn warp_skip() -> &'static [String] {
     static SKIP: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     SKIP.get_or_init(|| {

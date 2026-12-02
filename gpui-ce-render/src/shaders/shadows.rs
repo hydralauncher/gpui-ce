@@ -47,9 +47,33 @@ pub mod shadow {
         let half_size = Bounds::half_size(shadow.bounds);
         let center_to_point = position - Bounds::center(shadow.bounds);
         let corner_radius = pick_corner_radius(center_to_point, shadow.corner_radii);
+        let integration_radius = GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * shadow.blur_radius;
+        // Hydra patch: where the blur reaches no rounded corner (beside a straight edge, the
+        // most of a shadow's ring), the box's blur is the product of two exact integrals: two
+        // error functions per axis instead of the four-sample integral below (each sample a
+        // square root, two error functions and an exponential; the costliest per-pixel work
+        // on a software renderer).
+        let reach = abs(center_to_point) + vec2f(integration_radius, integration_radius);
+        let beside_vertical_edge = reach.y <= half_size.y - corner_radius;
+        let beside_horizontal_edge = reach.x <= half_size.x - corner_radius;
+        if beside_vertical_edge || beside_horizontal_edge {
+            let scale = sqrt(0.5) / shadow.blur_radius;
+            let horizontal = approximate_error_function(
+                vec2f(
+                    center_to_point.x + half_size.x,
+                    center_to_point.x - half_size.x,
+                ) * scale,
+            );
+            let vertical = approximate_error_function(
+                vec2f(
+                    center_to_point.y + half_size.y,
+                    center_to_point.y - half_size.y,
+                ) * scale,
+            );
+            return 0.25 * (horizontal.x - horizontal.y) * (vertical.x - vertical.y);
+        }
         let vertical_minimum = center_to_point.y - half_size.y;
         let vertical_maximum = center_to_point.y + half_size.y;
-        let integration_radius = GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * shadow.blur_radius;
         let integration_start = clamp(-integration_radius, vertical_minimum, vertical_maximum);
         let integration_end = clamp(integration_radius, vertical_minimum, vertical_maximum);
         let sample_step =
