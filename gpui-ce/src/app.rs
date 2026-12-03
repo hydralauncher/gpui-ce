@@ -1044,6 +1044,8 @@ pub struct App {
     pub(crate) restart_arguments: Vec<OsString>,
     pub(crate) layout_id_buffer: Vec<LayoutId>, // We recycle this memory across layout requests.
     pub(crate) propagate_event: bool,
+    /// Hydra patch: see [`App::set_click_observer`].
+    pub(crate) click_observer: Option<crate::ClickObserver>,
     pub(crate) prompt_builder: Option<PromptBuilder>,
     pub(crate) window_invalidators_by_entity:
         FxHashMap<EntityId, FxHashMap<WindowId, WindowInvalidator>>,
@@ -1167,6 +1169,7 @@ impl App {
                 window_closed_observers: SubscriberSet::new(),
                 layout_id_buffer: Default::default(),
                 propagate_event: true,
+                click_observer: None,
                 prompt_builder: Some(PromptBuilder::Default),
                 #[cfg(any(feature = "inspector", debug_assertions))]
                 inspector_renderer: None,
@@ -3233,6 +3236,24 @@ impl App {
                 true
             }),
         )
+    }
+
+    /// Hydra patch: calls `observer` for each click on an element with click listeners and an id,
+    /// in any window, before those listeners. `None`, the default, stops it.
+    ///
+    /// It sees what [`on_click`](crate::StatefulInteractiveElement::on_click) listeners see: left
+    /// clicks, and Enter or Space on a focused element. It runs once per clicked element, however
+    /// many listeners the element has. If a click bubbles from an element to an ancestor that
+    /// also has click listeners, it runs for each, the innermost first.
+    ///
+    /// Elements keep their id for the observer as they paint, so installing one when there was
+    /// none redraws the windows once.
+    pub fn set_click_observer(&mut self, observer: Option<crate::ClickObserver>) {
+        let was_off = self.click_observer.is_none();
+        self.click_observer = observer;
+        if was_off && observer.is_some() {
+            self.refresh_windows();
+        }
     }
 
     /// Calls `f` for every key-down that reaches any window, before it is dispatched.

@@ -1,6 +1,6 @@
 use crate::{
-    Bounds, Capslock, Context, Empty, IntoElement, Keystroke, LongPressEvent, Modifiers, Pixels,
-    Point, Render, TouchDragEvent, Window, point, seal::Sealed,
+    App, Bounds, Capslock, Context, ElementId, Empty, IntoElement, Keystroke, LongPressEvent,
+    Modifiers, Pixels, Point, Render, TouchDragEvent, Window, point, seal::Sealed,
 };
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
@@ -513,6 +513,20 @@ impl ClickEvent {
         }
     }
 }
+
+/// Hydra patch: a click on an element that has click listeners, as a [`ClickObserver`] sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct ClickObservation<'a> {
+    /// The clicked element's own id, without its ancestors' ids.
+    pub id: &'a ElementId,
+    /// The click that the element's listeners are about to receive.
+    pub event: &'a ClickEvent,
+}
+
+/// Hydra patch: sees the app's clicks. Install it with [`App::set_click_observer`].
+///
+/// The shared [`Window`] gives it no way to move the focus, refresh the window or close it.
+pub type ClickObserver = fn(&ClickObservation<'_>, &Window, &mut App);
 
 /// The key that triggered a keyboard click: Enter or Space.
 #[derive(Hash, PartialEq, Eq, Copy, Clone, Debug, Default)]

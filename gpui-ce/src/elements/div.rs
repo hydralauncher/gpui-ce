@@ -32,15 +32,15 @@ use crate::{HighlightStyle, StyledText, hsla};
 
 use crate::{
     Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, AppContext, Bounds, ClickEvent,
-    CursorStyle, DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
-    FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox, HitboxBehavior, HitboxId,
-    InspectorElementId, IntoElement, IsZero, KeyContext, KeyDownEvent, KeyUpEvent, KeyboardButton,
-    KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent, MouseButton,
-    MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent,
-    MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels, Point,
-    PointerChangeCause, Render, ScrollWheelEvent, SharedString, Size, Style, StyleRefinement,
-    StyleTransitionContext, StyleTransitionState, StyleTransitions, Styled, Task, TooltipId,
-    TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
+    ClickObservation, CursorStyle, DispatchPhase, Display, Element, ElementId, Entity, EntityId,
+    ExternalDragPayload, FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox,
+    HitboxBehavior, HitboxId, InspectorElementId, IntoElement, IsZero, KeyContext, KeyDownEvent,
+    KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent,
+    ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
+    PinchEvent, Pixels, Point, PointerChangeCause, Render, ScrollWheelEvent, SharedString, Size,
+    Style, StyleRefinement, StyleTransitionContext, StyleTransitionState, StyleTransitions, Styled,
+    Task, TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
 };
 use collections::HashMap;
 use gpui_util::ResultExt;
@@ -2373,6 +2373,22 @@ pub(crate) type PinchListener =
     Box<dyn Fn(&PinchEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
 
 pub(crate) type ClickListener = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+
+/// Hydra patch: tells the app's click observer about a click (see [`App::set_click_observer`]).
+fn observe_click(global_id: &GlobalElementId, event: &ClickEvent, window: &Window, cx: &mut App) {
+    // Copied out, so the observer can replace or clear itself.
+    let Some(observer) = cx.click_observer else {
+        return;
+    };
+    let Some(id) = global_id.last() else {
+        return;
+    };
+    let propagate_event = cx.propagate_event;
+    observer(&ClickObservation { id, event }, window, cx);
+    // The observer must not change the event's dispatch state.
+    cx.propagate_event = propagate_event;
+}
+
 type PointerProjector<R> = Rc<dyn Fn(Point<Pixels>, Bounds<Pixels>) -> Option<R>>;
 pub(crate) type CursorStyleResolver = PointerProjector<CursorStyle>;
 type HoverRegionCallback<R> = Rc<dyn Fn(&Option<R>, &mut Window, &mut App)>;
@@ -3635,7 +3651,13 @@ impl Interactivity {
                             window.insert_window_control_hitbox(area, hitbox.clone());
                         }
 
-                        self.paint_mouse_listeners(hitbox, element_state.as_mut(), window, cx);
+                        self.paint_mouse_listeners(
+                            global_id,
+                            hitbox,
+                            element_state.as_mut(),
+                            window,
+                            cx,
+                        );
                         self.paint_scroll_listener(hitbox, &style, window, cx);
                     }
 
@@ -3833,6 +3855,7 @@ impl Interactivity {
 
     fn paint_mouse_listeners(
         &mut self,
+        global_id: Option<&GlobalElementId>,
         hitbox: &Hitbox,
         element_state: Option<&mut InteractiveElementState>,
         window: &mut Window,
@@ -4052,6 +4075,13 @@ impl Interactivity {
                     .get_or_insert_with(Default::default)
                     .clone();
 
+                // Hydra patch: what the click observer gets. Nothing is kept without one.
+                let observed_id = if cx.click_observer.is_some() && !click_listeners.is_empty() {
+                    global_id.cloned()
+                } else {
+                    None
+                };
+
                 let current_view = window.current_view();
                 window.on_mouse_event({
                     let pending_mouse_down = pending_mouse_down.clone();
@@ -4125,6 +4155,7 @@ impl Interactivity {
                     // Press enter, space to trigger click, when the element is focused.
                     window.on_key_event({
                         let click_listeners = click_listeners.clone();
+                        let observed_id = observed_id.clone();
                         let hitbox = hitbox.clone();
                         move |event: &KeyUpEvent, phase, window, cx| {
                             if phase.bubble() && !window.default_prevented() {
@@ -4151,6 +4182,9 @@ impl Interactivity {
                                         bounds: hitbox.bounds,
                                     });
 
+                                    if let Some(id) = &observed_id {
+                                        observe_click(id, &click_event, window, cx);
+                                    }
                                     for listener in &click_listeners {
                                         listener(&click_event, window, cx);
                                     }
@@ -4199,6 +4233,9 @@ impl Interactivity {
 
                                 match btn {
                                     MouseButton::Left => {
+                                        if let Some(id) = &observed_id {
+                                            observe_click(id, &mouse_click, window, cx);
+                                        }
                                         for listener in &click_listeners {
                                             listener(&mouse_click, window, cx);
                                         }
