@@ -1076,6 +1076,37 @@ or after 3 seconds whatever happened. It appeared empty before, until the
 first frame was drawn: about 0.1 s on a GPU, about a second on WARP in a
 slow VM. `GPUI_FIRST_PAINT_CLOAK=0` shows windows at once again.
 
+## Click observer (opt-in)
+
+`src/app.rs` (`App::set_click_observer`), `src/interactive.rs`
+(`ClickObservation`, `ClickObserver`) and `src/elements/div.rs`
+(`observe_click`, `paint_mouse_listeners`) (2026-12-03): the app can see which
+element was clicked without touching its `on_click` listeners (Hydra Neo's
+analytics). `cx.set_click_observer(Some(observer))` installs a plain `fn`,
+`None` clears it. The observer gets the clicked element's own `ElementId` (the
+last one of its global id, borrowed), the `ClickEvent` (mouse or keyboard), a
+shared `Window` and the `App`.
+
+- It runs once per clicked element, before the element's listeners, which may
+  remove the element or close the window. Only for elements with click
+  listeners and an id: left clicks, and Enter or Space. `on_aux_click`,
+  `InteractiveText::on_click`, `on_mouse_down` / `on_mouse_up` and
+  `on_a11y_action` listeners are not reported. A screen reader's click is,
+  where gpui turns it into a mouse click at the element's center.
+- If a click bubbles from an element to an ancestor that also has click
+  listeners, both are reported, the innermost first.
+- The observer can't change the event: the `Window` is shared, and
+  `cx.propagate_event` is restored after the call. It may set or clear the
+  observer.
+- Every id variant is reported. The app decides which ones it can use.
+
+Cost: without an observer, one check per click, and one per painted element
+with click, aux-click or drag listeners. With one, each painted element with
+click listeners clones its global id into its mouse-up listener (an `Arc`
+count, no allocation), and a focused one into its key-up listener too.
+Elements painted before the observer was installed have no id to report, so
+installing one when there was none redraws the windows once.
+
 ## gpui_ce_parley 0.3.0 (`../gpui-ce-parley`)
 
 The crates.io release (src, Cargo.toml without its bench target, the
