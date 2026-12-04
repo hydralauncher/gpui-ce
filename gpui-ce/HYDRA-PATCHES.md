@@ -804,6 +804,15 @@ vendor/gpui-ce-wgpu.hydra.patch`; run from the crate's folder,
   grayscale gamma ratios and enhanced contrast go to
   `gpui::set_chromium_grayscale_shader_correction`, so the swash rasterizer
   can undo them for Chromium's grayscale text.
+- `src/wgpu_renderer/platform.rs` (`new_for_target`, `attempt_backend`,
+  2026-12-04): a new window's context tries every backend (Vulkan, then GL)
+  for a GPU before it tries any for a software renderer. Before, each
+  backend allowed a software adapter, so a GPU with OpenGL but no Vulkan
+  driver (WSL's D3D12 Mesa driver, older cards, some VMs) was drawn on the
+  CPU by Vulkan's lavapipe, and GL was never tried. A PC with a GPU on
+  Vulkan pays nothing; a PC with no GPU anywhere creates one Vulkan and one
+  GL instance more before it settles on the software renderer, as before.
+  Device-lost recovery already rejected software adapters.
 
 With these, `Window::with_element_mask_group` and
 `with_element_transform_group` fall back only on macOS (crates.io's Metal

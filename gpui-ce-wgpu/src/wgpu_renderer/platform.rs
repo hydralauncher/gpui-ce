@@ -116,37 +116,72 @@ impl WgpuRenderer {
             );
         }
 
-        let (context, renderer) = NativeBackend::try_in_order(
-            "a GPU context and renderer for the window",
-            backend_order,
-            |backend| {
-                let instance = backend.instance(display());
-                let surface = create_surface(&instance.raw, surface_target)?;
-                let context = WgpuContext::new_with_adapter_policy(
-                    instance,
-                    &surface,
-                    compositor_gpu,
-                    SoftwareAdapterPolicy::Allow,
-                    extra_requirements.as_ref(),
-                )?;
-                let attempt_config = WgpuSurfaceConfig {
-                    size: config.size,
-                    transparent: config.transparent,
-                    preferred_present_mode: config.preferred_present_mode,
-                };
-                let renderer = new_internal_with_validation_scope(
-                    Some(Rc::clone(&gpu_context)),
-                    &context,
-                    Some(surface),
-                    attempt_config,
-                    compositor_gpu,
-                    extra_requirements.clone(),
-                )?;
-                Ok((context, renderer))
-            },
-        )?;
+        // Every backend is tried for a GPU before any is tried for a software
+        // renderer. Otherwise a GPU with OpenGL but no Vulkan driver (WSL, older
+        // cards, some VMs) is drawn by Vulkan's CPU renderer (lavapipe), since
+        // Vulkan comes first and accepts it.
+        let attempt = |adapter_policy: SoftwareAdapterPolicy| {
+            NativeBackend::try_in_order(
+                "a GPU context and renderer for the window",
+                backend_order,
+                |backend| {
+                    Self::attempt_backend(
+                        backend,
+                        &gpu_context,
+                        display,
+                        surface_target,
+                        &config,
+                        compositor_gpu,
+                        extra_requirements.as_ref(),
+                        adapter_policy,
+                    )
+                },
+            )
+        };
+        let (context, renderer) = attempt(SoftwareAdapterPolicy::Reject).or_else(|error| {
+            log::info!("No GPU renderer ({error:#}); trying software renderers");
+            attempt(SoftwareAdapterPolicy::Allow)
+        })?;
         *context_slot = Some(context);
         Ok(renderer)
+    }
+
+    /// One backend's context and renderer for a new window.
+    #[cfg(not(target_family = "wasm"))]
+    #[allow(clippy::too_many_arguments)]
+    fn attempt_backend(
+        backend: NativeBackend,
+        gpu_context: &GpuContext,
+        display: DisplayHandleSource<'_>,
+        surface_target: NativeSurfaceTarget,
+        config: &WgpuSurfaceConfig,
+        compositor_gpu: Option<CompositorGpuHint>,
+        extra_requirements: Option<&WgpuDeviceRequirements>,
+        adapter_policy: SoftwareAdapterPolicy,
+    ) -> anyhow::Result<(WgpuContext, Self)> {
+        let instance = backend.instance(display());
+        let surface = create_surface(&instance.raw, surface_target)?;
+        let context = WgpuContext::new_with_adapter_policy(
+            instance,
+            &surface,
+            compositor_gpu,
+            adapter_policy,
+            extra_requirements,
+        )?;
+        let attempt_config = WgpuSurfaceConfig {
+            size: config.size,
+            transparent: config.transparent,
+            preferred_present_mode: config.preferred_present_mode,
+        };
+        let renderer = new_internal_with_validation_scope(
+            Some(Rc::clone(gpu_context)),
+            &context,
+            Some(surface),
+            attempt_config,
+            compositor_gpu,
+            extra_requirements.cloned(),
+        )?;
+        Ok((context, renderer))
     }
 
     #[cfg(target_family = "wasm")]
