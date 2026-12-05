@@ -619,7 +619,11 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
     texture). When no clip stayed
     put (a header collapsing above the list moves and grows the list's clip
     in the same frame), the region where the old and new clips overlap moves
-    instead, as long as most moved primitives agree on it; a clip that only
+    instead, as long as most moved primitives agree on it, and the rest of
+    both clips is drawn again (since 2026-12-05: the library's toolbar easing
+    back moved the grid's clip down a pixel or two a frame, less than the
+    antialiasing slack the changed tiles on the region's edge allow, and each
+    frame left a row of the covers' old pixels above the grid); a clip that only
     rode along with the scroll (a card's own clip) is never the region, but
     since 2026-12-01 what moved inside it votes for the smallest clip that
     stayed put around it (a profile page of cards clipped to their rounded

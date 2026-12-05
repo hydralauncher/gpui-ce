@@ -317,6 +317,16 @@ impl Area {
         }
     }
 
+    /// Whole pixels covering this box.
+    fn outer_pixels(self) -> Self {
+        Self {
+            x0: self.x0.floor(),
+            y0: self.y0.floor(),
+            x1: self.x1.ceil(),
+            y1: self.y1.ceil(),
+        }
+    }
+
     /// The parts of this box outside `hole`, as up to four boxes.
     fn minus(self, hole: Self) -> SmallVec<[Self; 4]> {
         let hole = hole.intersect(self);
@@ -1559,7 +1569,7 @@ impl DamageTracker {
         // A scroll: shift the region, then draw what didn't just move.
         let mut shift = None;
         let areas = match self.find_shift(window, skip_backdrops) {
-            Some((dy, region)) => {
+            Some((dy, region, moved_clip)) => {
                 let shifted = region
                     .offset_y(-(dy as f32))
                     .intersect(region)
@@ -1569,6 +1579,15 @@ impl DamageTracker {
                         shift = Some(Shift { area, dy });
                         let mut areas = self.shift_damage(dy, region, shifted);
                         areas.extend(self.damage_outside(region));
+                        // Hydra patch: the scroller's clip itself moved or grew. What the
+                        // content drew between the clip's old and new edges lies outside the
+                        // shifted region, and `damage_outside` misses it while the clip moves
+                        // less than its antialiasing slack: a toolbar easing back above a
+                        // list moved the list's clip a pixel or two a frame and left a row of
+                        // the cards' old pixels behind on each frame.
+                        if let Some(clips) = moved_clip {
+                            areas.extend(clips.intersect(window).outer_pixels().minus(region));
+                        }
                         areas
                     }
                     None => dirty,
@@ -1691,8 +1710,9 @@ impl DamageTracker {
     }
 
     /// A region whose content moved by one whole-pixel distance: the distance most moved
-    /// primitives share, and the unmoved clip most of them are in.
-    fn find_shift(&self, window: Area, skip_backdrops: bool) -> Option<(i32, Area)> {
+    /// primitives share, and the unmoved clip most of them are in. When that clip moved or grew
+    /// (the region is what its old and new boxes share), also both boxes together.
+    fn find_shift(&self, window: Area, skip_backdrops: bool) -> Option<(i32, Area, Option<Area>)> {
         let mut by_key: FxHashMap<u64, SmallVec<[usize; 2]>> = FxHashMap::default();
         for (index, item) in self.previous_items.iter().enumerate() {
             if item.movable {
@@ -1734,6 +1754,8 @@ impl DamageTracker {
         // shifts). A clip moving with the content (a box inside the scroller) is neither.
         let mut clips: FxHashMap<[i32; 4], u32> = FxHashMap::default();
         let mut overlaps: FxHashMap<[i32; 4], u32> = FxHashMap::default();
+        // each overlap's old and new clips together
+        let mut overlap_clips: FxHashMap<[i32; 4], Area> = FxHashMap::default();
         let mut carried: SmallVec<[Area; 64]> = SmallVec::new();
         let key = |m: Area| {
             [
@@ -1763,13 +1785,17 @@ impl DamageTracker {
                     moved_with = true;
                 } else if overlap.is_none() {
                     let both = old.mask.intersect(item.mask);
-                    overlap = (!both.is_empty()).then_some(both);
+                    overlap = (!both.is_empty()).then_some((both, old.mask.union(item.mask)));
                 }
             }
             if stayed_put {
                 *clips.entry(key(item.mask)).or_default() += 1;
-            } else if let Some(both) = overlap {
+            } else if let Some((both, either)) = overlap {
                 *overlaps.entry(key(both)).or_default() += 1;
+                overlap_clips
+                    .entry(key(both))
+                    .and_modify(|all| *all = all.union(either))
+                    .or_insert(either);
             } else if moved_with {
                 carried.push(item.mask);
             }
@@ -1805,7 +1831,10 @@ impl DamageTracker {
                 .filter(|(_, count)| **count >= SHIFT_MIN_MATCHES)
                 .map(|(clip, count)| (*clip, *count))
         };
-        let Some((clip, _)) = best(&clips).or_else(|| best(&overlaps)) else {
+        let Some((clip, moved_clip)) = best(&clips)
+            .map(|(clip, _)| (clip, None))
+            .or_else(|| best(&overlaps).map(|(clip, _)| (clip, overlap_clips.get(&clip).copied())))
+        else {
             self.shift_miss.set("no scroll: too few moved in one clip");
             return None;
         };
@@ -1874,7 +1903,7 @@ impl DamageTracker {
             return None;
         }
         self.shift_miss.set("");
-        Some((dy, region))
+        Some((dy, region, moved_clip))
     }
 
     /// The changed tiles' parts outside the scrolled `region`. A tile the region's edge crosses
