@@ -280,7 +280,13 @@ pub struct RenderImage {
     /// The scale factor of this image on render.
     pub(crate) scale_factor: f32,
     data: SmallVec<[Frame; 1]>,
+    /// Hydra patch: the atlas tile this image draws from, when it shares one
+    /// ([`RenderImage::sharing_tile`]).
+    shared_tile: Option<ImageId>,
 }
+
+/// The source of every [`ImageId`].
+static NEXT_IMAGE_ID: AtomicUsize = AtomicUsize::new(0);
 
 impl PartialEq for RenderImage {
     fn eq(&self, other: &Self) -> bool {
@@ -309,15 +315,39 @@ impl RenderImage {
     /// assert_eq!(image.as_bytes(0).map(|bytes| bytes.len()), Some(2 * 3 * 4));
     /// ```
     pub fn new(data: impl Into<SmallVec<[Frame; 1]>>) -> Self {
-        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-
         let data = data.into();
         image_memory::created(&data);
         Self {
-            id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
+            id: ImageId(NEXT_IMAGE_ID.fetch_add(1, SeqCst)),
             scale_factor: 1.0,
             data,
+            shared_tile: None,
         }
+    }
+
+    /// Hydra patch: a new id for an atlas tile that images share ([`RenderImage::sharing_tile`]).
+    /// Release it with [`release_shared_tile`] once no image uses it.
+    pub fn new_shared_tile() -> ImageId {
+        ImageId(NEXT_IMAGE_ID.fetch_add(1, SeqCst))
+    }
+
+    /// Hydra patch: this image, drawn from the atlas tile `tile` instead of a tile of its own.
+    /// The frames of an animation share one tile: painting one writes its pixels over the
+    /// tile's, and [`crate::Window::show_shared_frame`] shows the next one with no view drawn
+    /// again. Every image sharing a tile has one frame, of the same size.
+    pub fn sharing_tile(mut self, tile: ImageId) -> Self {
+        self.shared_tile = Some(tile);
+        self
+    }
+
+    /// Hydra patch: the id of the atlas tile this image draws from: its shared tile, or its own.
+    pub fn tile_id(&self) -> ImageId {
+        self.shared_tile.unwrap_or(self.id)
+    }
+
+    /// Hydra patch: whether this image draws from a shared tile.
+    pub fn shares_tile(&self) -> bool {
+        self.shared_tile.is_some()
     }
 
     /// Returns the pixels of frame `frame_index` as BGRA bytes, four per pixel, with rows packed and
@@ -367,8 +397,16 @@ impl RenderImage {
 /// `Window::drop_image`, which most call sites never did.
 impl Drop for RenderImage {
     fn drop(&mut self) {
-        image_memory::dropped(self.id, &self.data);
+        // an image sharing a tile never had one of its own
+        let id = self.shared_tile.is_none().then_some(self.id);
+        image_memory::dropped(id, &self.data);
     }
+}
+
+/// Hydra patch: the shared atlas tile `tile` ([`RenderImage::new_shared_tile`]) leaves the
+/// windows' atlases, on each window's next draw. Call it once no image shares it.
+pub fn release_shared_tile(tile: ImageId) {
+    image_memory::released(tile);
 }
 
 /// What the process holds for images and text (`HYDRA_MEM_STATS` in the
@@ -444,12 +482,24 @@ pub(crate) mod image_memory {
         LIVE_BYTES.fetch_add(bytes(frames), Relaxed);
     }
 
-    pub(crate) fn dropped(id: ImageId, frames: &[Frame]) {
+    /// `id`: the image's, when it may have tiles of its own in the atlases.
+    pub(crate) fn dropped(id: Option<ImageId>, frames: &[Frame]) {
         LIVE.fetch_sub(1, Relaxed);
         LIVE_BYTES.fetch_sub(bytes(frames), Relaxed);
+        let Some(id) = id else {
+            return;
+        };
         let mut d = lock();
         if !d.cursors.is_empty() {
             d.entries.push_back((id, frames.len()));
+        }
+    }
+
+    /// A shared tile nobody draws from any more (one frame).
+    pub(crate) fn released(tile: ImageId) {
+        let mut d = lock();
+        if !d.cursors.is_empty() {
+            d.entries.push_back((tile, 1));
         }
     }
 

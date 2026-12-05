@@ -1,19 +1,20 @@
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
-    AsyncWindowContext, AtlasTile, AvailableSpace, BackdropFilter, Background, BorderStyle, Bounds,
-    BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
-    DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
-    EntityId, EventEmitter, FileDropEvent, Filter, FilterBoundary, FontId, Global, GlobalElementId,
-    GlyphId, GlyphRenderMode, GpuSpecs, InputHandler, InputPreference, IntoElement, IsZero,
-    KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, Lerp,
-    LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite, Motion, MouseButton,
-    MouseEvent, MouseMoveEvent, MouseUpEvent, PaintSurface, Path, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
-    Priority, PromptButton, PromptLevel, Quad, RasterizedGlyphFormat, Render, RenderGlyphParams,
-    RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, ResolvedDirection,
-    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledFilter, ScaledPixels,
-    Scene, Shadow, SharedString, Size, StrikethroughStyle, Style, SubpixelSprite, SubscriberSet,
-    Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task,
+    AsyncWindowContext, AtlasKey, AtlasTile, AvailableSpace, BackdropFilter, Background,
+    BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode, CursorStyle,
+    Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId,
+    Edges, Effect, Entity, EntityId, EventEmitter, FileDropEvent, Filter, FilterBoundary, FontId,
+    Global, GlobalElementId, GlyphId, GlyphRenderMode, GpuSpecs, ImageId, InputHandler,
+    InputPreference, IntoElement, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
+    Keystroke, KeystrokeEvent, LayoutId, Lerp, LineLayoutIndex, Modifiers, ModifiersChangedEvent,
+    MonochromeSprite, Motion, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, PaintSurface,
+    Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad,
+    RasterizedGlyphFormat, Render, RenderGlyphParams, RenderImage, RenderImageParams,
+    RenderSvgParams, Replay, ResizeEdge, ResolvedDirection, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledFilter, ScaledPixels, Scene, Shadow,
+    SharedString, Size, StrikethroughStyle, Style, SubpixelSprite, SubscriberSet, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task,
     TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
     TextStyleRefinement, ThermalState, TransformationMatrix, Transition, TransitionState,
     Underline, UnderlineStyle, UnicodeBidi, WindowAppearance, WindowBackgroundAppearance,
@@ -213,6 +214,9 @@ pub(crate) mod frame_stats {
         since: Option<Instant>,
         draw: Vec<Duration>,
         present: Vec<Duration>,
+        /// frames that only presented the last scene again
+        /// (`Window::request_present`)
+        present_only: Vec<Duration>,
         /// request layout (the views' renders), prepaint (layout), paint
         phases: [Duration; 3],
         /// render time and calls per view type
@@ -273,48 +277,93 @@ pub(crate) mod frame_stats {
     pub fn record(draw: Duration, present: Duration) {
         STATS.with(|stats| {
             let mut stats = stats.borrow_mut();
-            let since = *stats.since.get_or_insert_with(Instant::now);
+            stats.since.get_or_insert_with(Instant::now);
             stats.draw.push(draw);
             stats.present.push(present);
             let phases = PHASES.with(|p| p.replace([Duration::ZERO; 3]));
             for (total, phase) in stats.phases.iter_mut().zip(phases) {
                 *total += phase;
             }
-            let elapsed = since.elapsed();
-            if elapsed >= Duration::from_secs(2) {
-                let frames = stats.draw.len();
-                let per_frame = |d: Duration| d.as_secs_f64() * 1000.0 / frames as f64;
-                let draw = summary(&mut stats.draw);
-                let present = summary(&mut stats.present);
-                let [layout, prepaint, paint] = stats.phases.map(per_frame);
-                let mut views: Vec<_> = stats.views.iter().collect();
-                views.sort_by(|a, b| b.1.0.cmp(&a.1.0));
-                let views: Vec<String> = views
-                    .iter()
-                    .take(6)
-                    .map(|(name, (total, calls))| {
-                        let short = name.rsplit("::").next().unwrap_or(name);
-                        format!("{short} {:.2}ms x{:.1}", per_frame(*total), *calls as f64 / frames as f64)
-                    })
-                    .collect();
-                let mut sources: Vec<_> = stats.sources.iter().collect();
-                sources.sort_by(|a, b| b.1.cmp(a.1));
-                let sources: Vec<String> = sources
-                    .iter()
-                    .take(6)
-                    .map(|((kind, at), count)| {
-                        format!("{kind} {}:{} x{:.1}", at.file(), at.line(), **count as f64 / frames as f64)
-                    })
-                    .collect();
-                eprintln!(
-                    "[frame-stats] {frames} frames in {:.1}s | draw ms {draw} | present ms {present} | per frame: request_layout {layout:.2} prepaint {prepaint:.2} paint {paint:.2} | renders: {} | requests: {}",
-                    elapsed.as_secs_f64(),
-                    views.join(", "),
-                    sources.join(", ")
-                );
-                *stats = Window::default();
-            }
+            flush(&mut stats);
         });
+    }
+
+    /// Hydra patch: a frame that only presented the last scene again.
+    pub fn record_present_only(present: Duration) {
+        STATS.with(|stats| {
+            let mut stats = stats.borrow_mut();
+            stats.since.get_or_insert_with(Instant::now);
+            stats.present_only.push(present);
+            flush(&mut stats);
+        });
+    }
+
+    /// Print the summary every 2 seconds.
+    fn flush(stats: &mut Window) {
+        let Some(since) = stats.since else {
+            return;
+        };
+        let elapsed = since.elapsed();
+        if elapsed < Duration::from_secs(2) {
+            return;
+        }
+        let frames = stats.draw.len();
+        let per_frame = |d: Duration| d.as_secs_f64() * 1000.0 / frames.max(1) as f64;
+        let draw = if frames == 0 {
+            "none".to_string()
+        } else {
+            summary(&mut stats.draw)
+        };
+        let present = if frames == 0 {
+            "none".to_string()
+        } else {
+            summary(&mut stats.present)
+        };
+        let present_only = if stats.present_only.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " | presents only {} ms {}",
+                stats.present_only.len(),
+                summary(&mut stats.present_only)
+            )
+        };
+        let [layout, prepaint, paint] = stats.phases.map(per_frame);
+        let mut views: Vec<_> = stats.views.iter().collect();
+        views.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        let views: Vec<String> = views
+            .iter()
+            .take(6)
+            .map(|(name, (total, calls))| {
+                let short = name.rsplit("::").next().unwrap_or(name);
+                format!(
+                    "{short} {:.2}ms x{:.1}",
+                    per_frame(*total),
+                    *calls as f64 / frames as f64
+                )
+            })
+            .collect();
+        let mut sources: Vec<_> = stats.sources.iter().collect();
+        sources.sort_by(|a, b| b.1.cmp(a.1));
+        let sources: Vec<String> = sources
+            .iter()
+            .take(6)
+            .map(|((kind, at), count)| {
+                format!(
+                    "{kind} {}:{} x{:.1}",
+                    at.file(),
+                    at.line(),
+                    **count as f64 / frames as f64
+                )
+            })
+            .collect();
+        eprintln!(
+            "[frame-stats] {frames} frames in {:.1}s | draw ms {draw} | present ms {present}{present_only} | per frame: request_layout {layout:.2} prepaint {prepaint:.2} paint {paint:.2} | renders: {} | requests: {}",
+            elapsed.as_secs_f64(),
+            views.join(", "),
+            sources.join(", ")
+        );
+        *stats = Window::default();
     }
 }
 
@@ -1865,6 +1914,9 @@ pub struct Window {
     /// Hydra patch: images dropped since the last draw, whose tiles leave
     /// `sprite_atlas`.
     dropped_images: crate::assets::image_memory::DroppedImages,
+    /// Hydra patch: the image each shared atlas tile ([`RenderImage::sharing_tile`]) holds, by
+    /// tile.
+    shared_tiles: FxHashMap<ImageId, ImageId>,
     text_system: Arc<WindowTextSystem>,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
@@ -2702,7 +2754,13 @@ impl Window {
                     })
                 } else if needs_present {
                     handle
-                        .update(&mut cx, |_, window, _| window.present())
+                        .update(&mut cx, |_, window, _| {
+                            let stats = frame_stats::enabled().then(Instant::now);
+                            window.present();
+                            if let Some(start) = stats {
+                                frame_stats::record_present_only(start.elapsed());
+                            }
+                        })
                         .log_err();
                 }
 
@@ -2940,6 +2998,7 @@ impl Window {
             is_minimizable,
             sprite_atlas,
             dropped_images: crate::assets::image_memory::DroppedImages::new(),
+            shared_tiles: FxHashMap::default(),
             text_system,
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
@@ -7552,27 +7611,37 @@ impl Window {
             return Ok(());
         }
 
-        let params = RenderImageParams {
-            image_id: data.id,
+        // Hydra patch: an image sharing a tile draws from it
+        let tile_image = data.tile_id();
+        let key: AtlasKey = RenderImageParams {
+            image_id: tile_image,
             frame_index,
-        };
+        }
+        .into();
 
         let atlas = self.atlas_key();
+        let mut uploaded = false;
         let tile = self
             .sprite_atlas
-            .get_or_insert_with(params.into(), &mut || {
+            .get_or_insert_with(key.clone(), &mut || {
                 let bytes = data
                     .as_bytes(frame_index)
                     .expect("It's the caller's job to pass a valid frame index");
                 crate::assets::atlas_memory::uploaded_image(
                     atlas,
-                    data.id,
+                    tile_image,
                     frame_index,
                     bytes.len(),
                 );
+                uploaded = true;
                 Ok(Some((data.size(frame_index), Cow::Borrowed(bytes))))
             })?
             .expect("Callback above only returns Some");
+        let tile = if data.shares_tile() {
+            self.fill_shared_tile(key, tile, &data, uploaded)?
+        } else {
+            tile
+        };
 
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
@@ -7677,14 +7746,19 @@ impl Window {
     /// painted. The `Result` is always `Ok`, and it exists so the method can be extended later.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         let atlas = self.atlas_key();
+        // Hydra patch: an image sharing a tile drops the tile
+        let image_id = data.tile_id();
         for frame_index in 0..data.frame_count() {
             let params = RenderImageParams {
-                image_id: data.id,
+                image_id,
                 frame_index,
             };
 
             self.sprite_atlas.remove(&params.clone().into());
-            crate::assets::atlas_memory::removed_image(atlas, data.id, frame_index);
+            crate::assets::atlas_memory::removed_image(atlas, image_id, frame_index);
+        }
+        if data.shares_tile() {
+            self.shared_tiles.remove(&image_id);
         }
 
         Ok(())
@@ -7693,6 +7767,95 @@ impl Window {
     /// Hydra patch: this window's atlas, as `atlas_memory` keys it.
     fn atlas_key(&self) -> usize {
         Arc::as_ptr(&self.sprite_atlas) as *const () as usize
+    }
+
+    /// Hydra patch: `tile`, the shared tile of `data`, holds `data`'s pixels (`uploaded`: they
+    /// were just uploaded into it). Returns the tile, which moves when the atlas can't rewrite
+    /// it in place.
+    fn fill_shared_tile(
+        &mut self,
+        key: AtlasKey,
+        tile: AtlasTile,
+        data: &RenderImage,
+        uploaded: bool,
+    ) -> Result<AtlasTile> {
+        let tile_image = data.tile_id();
+        if uploaded || self.shared_tiles.get(&tile_image) == Some(&data.id) {
+            self.shared_tiles.insert(tile_image, data.id);
+            return Ok(tile);
+        }
+        let bytes = data
+            .as_bytes(0)
+            .context("a shared tile's image has one frame")?;
+        let tile = match self.sprite_atlas.rewrite(&key, data.size(0), bytes) {
+            Some(tile) => tile,
+            None => {
+                self.sprite_atlas.remove(&key);
+                let atlas = self.atlas_key();
+                crate::assets::atlas_memory::uploaded_image(atlas, tile_image, 0, bytes.len());
+                self.sprite_atlas
+                    .get_or_insert_with(key, &mut || {
+                        Ok(Some((data.size(0), Cow::Borrowed(bytes))))
+                    })?
+                    .context("the atlas didn't take the picture")?
+            }
+        };
+        self.shared_tiles.insert(tile_image, data.id);
+        Ok(tile)
+    }
+
+    /// Hydra patch: shows `image`, an image sharing an atlas tile
+    /// ([`RenderImage::sharing_tile`]), wherever the last frame drew that tile, with no render,
+    /// layout or paint. Its pixels go over the tile's, and the next frame draws the window's last
+    /// scene again ([`Window::request_present`]); a renderer that redraws only what changed
+    /// redraws only where the tile shows. The frames of an animation share a tile, so showing
+    /// the next one costs no view drawn again.
+    ///
+    /// Returns `false`, and changes nothing, when the window isn't presenting its frames
+    /// (minimized, covered; [`Window::is_visible`]), the last frame didn't draw the tile (the
+    /// element isn't on screen, or hasn't painted yet) or the atlas can't rewrite it in place:
+    /// notify the view that paints `image` instead. A hidden window draws no frames, so an
+    /// animation driven by its draws stops there.
+    pub fn show_shared_frame(&mut self, image: &RenderImage) -> bool {
+        if !image.shares_tile() || !self.is_visible() {
+            return false;
+        }
+        let tile_image = image.tile_id();
+        let key: AtlasKey = RenderImageParams {
+            image_id: tile_image,
+            frame_index: 0,
+        }
+        .into();
+        let Some(tile) = self.sprite_atlas.tile(&key) else {
+            return false;
+        };
+        let drawn = self
+            .rendered_frame
+            .scene
+            .polychrome_sprites
+            .iter()
+            .any(|sprite| {
+                sprite.tile.texture_id == tile.texture_id && sprite.tile.tile_id == tile.tile_id
+            });
+        if !drawn {
+            return false;
+        }
+        if self.shared_tiles.get(&tile_image) == Some(&image.id) {
+            return true;
+        }
+        let Some(bytes) = image.as_bytes(0) else {
+            return false;
+        };
+        if self
+            .sprite_atlas
+            .rewrite(&key, image.size(0), bytes)
+            .is_none()
+        {
+            return false;
+        }
+        self.shared_tiles.insert(tile_image, image.id);
+        self.request_present();
+        true
     }
 
     /// Hydra patch: the tiles of the images dropped since the last draw
@@ -7707,6 +7870,7 @@ impl Window {
         let atlas = self.atlas_key();
         let mut removed = false;
         for (image_id, frames) in dropped {
+            self.shared_tiles.remove(&image_id);
             for frame_index in 0..frames {
                 if crate::assets::atlas_memory::removed_image(atlas, image_id, frame_index) {
                     let params = RenderImageParams {

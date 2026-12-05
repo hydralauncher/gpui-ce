@@ -2741,6 +2741,25 @@ pub trait PlatformAtlas {
     /// Removes the tile for `key`, freeing its space in the atlas.
     fn remove(&self, key: &AtlasKey);
 
+    /// Hydra patch: the tile for `key`, if it has one. Nothing is uploaded. Atlases that don't
+    /// rewrite tiles ([`PlatformAtlas::rewrite`]) return `None`.
+    fn tile(&self, _key: &AtlasKey) -> Option<AtlasTile> {
+        None
+    }
+
+    /// Hydra patch: writes `bytes`, a picture of `size`, over the pixels of `key`'s tile, which
+    /// stays where it is in the atlas, and returns the tile. Returns `None`, and changes
+    /// nothing, when `key` has no tile, the tile is another size, or the atlas can't rewrite
+    /// tiles. A renderer that redraws only what changed redraws what shows the tile.
+    fn rewrite(
+        &self,
+        _key: &AtlasKey,
+        _size: Size<DevicePixels>,
+        _bytes: &[u8],
+    ) -> Option<AtlasTile> {
+        None
+    }
+
     /// Returns `true` if the atlas has a tile for `key`. Atlases that don't track this return `false`.
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
@@ -2776,6 +2795,11 @@ impl<Backend> AtlasState<Backend> {
 
     pub fn contains(&self, key: &AtlasKey) -> bool {
         self.tiles_by_key.contains_key(key)
+    }
+
+    /// Hydra patch: the tile for `key`, if it has one.
+    pub fn get(&self, key: &AtlasKey) -> Option<AtlasTile> {
+        self.tiles_by_key.get(key).copied()
     }
 
     pub fn clear(&mut self, reset_backend: impl FnOnce(&mut Backend)) {

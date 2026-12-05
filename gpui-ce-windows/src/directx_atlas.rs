@@ -165,6 +165,37 @@ impl PlatformAtlas for DirectXAtlas {
         state.glyph_cache.remove(key);
         state.atlas.remove(key);
     }
+
+    fn tile(&self, key: &AtlasKey) -> Option<AtlasTile> {
+        self.0.lock().atlas.get(key)
+    }
+
+    fn rewrite(&self, key: &AtlasKey, size: Size<DevicePixels>, bytes: &[u8]) -> Option<AtlasTile> {
+        let mut state = self.0.lock();
+        let tile = state.atlas.get(key)?;
+        if tile.bounds.size != size || key.texture_kind().validate_upload(size, bytes).is_err() {
+            return None;
+        }
+        let textures = &mut state.atlas.backend;
+        textures
+            .texture(tile.texture_id)?
+            .upload(&textures.device_context, tile.bounds, bytes);
+        let opaque = matches!(tile.texture_id.kind, AtlasTextureKind::Polychrome)
+            && bytes.chunks_exact(4).all(|pixel| pixel[3] == 255);
+        if opaque {
+            textures
+                .opaque_tiles
+                .insert((tile.texture_id, tile.tile_id.0));
+        } else {
+            textures
+                .opaque_tiles
+                .remove(&(tile.texture_id, tile.tile_id.0));
+        }
+        // the tile shows other pixels now, as a removed tile's id does when it comes back:
+        // damage tracking redraws what draws it
+        textures.removed_tiles.push(tile);
+        Some(tile)
+    }
 }
 
 impl AtlasBackend for DirectXAtlasTextures {

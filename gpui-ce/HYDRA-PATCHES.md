@@ -36,7 +36,9 @@ Patches:
   It also lists what asked for those frames: the call sites of
   `request_animation_frame`, `on_next_frame`, `refresh` and `notify`
   (`#[track_caller]` on them and on `App`'s `notify`), with how many times
-  per frame, so a window that never settles names its cause.
+  per frame, so a window that never settles names its cause. Frames that
+  only presented the last scene again (`request_present`) are counted
+  apart, with their present times ("presents only").
 
 ### Element transforms and edge masks (2026-11-11)
 
@@ -211,6 +213,45 @@ Limits, by design or left for later:
   is inside the content mask. The app's animations (`anim_image.rs`, frames
   decoded while they play) stop advancing and decoding off screen, as a
   browser does. `None` while the image lays out and outside `img`.
+
+### Animation frames share an atlas tile (2026-12-05)
+
+The app's animations (`anim_image.rs`) made each frame its own
+`RenderImage` and notified the view drawing it when the next one was due.
+GPUI draws a notified view's parents too, so a profile banner rebuilt the
+whole page (render, layout, paint) for each of its frames (17 a second),
+and each frame was a new atlas tile.
+
+- `src/assets.rs`: `RenderImage::sharing_tile(tile)` makes an image draw
+  from the atlas tile `tile` (a new id from `RenderImage::new_shared_tile`)
+  instead of a tile of its own; `tile_id()` and `shares_tile()` say which.
+  `release_shared_tile(tile)` queues the tile for removal from every
+  window's atlas, as a dropped image's tiles are. An image sharing a tile
+  isn't queued when it drops: it never had a tile of its own.
+- `src/platform.rs`: `PlatformAtlas::tile(key)` (the tile, no upload) and
+  `PlatformAtlas::rewrite(key, size, bytes)`, which writes a picture of the
+  same size over a tile's pixels where it is. Both default to `None` (the
+  Metal and headless atlases), and `AtlasState::get`.
+- `src/window.rs`: `paint_image` keys an image sharing a tile by the tile,
+  and rewrites the tile when it holds another of its images
+  (`shared_tiles`, per window; removed and inserted again where the atlas
+  can't rewrite); `drop_image` on such an image drops the shared tile.
+  `Window::show_shared_frame(image)` writes `image` over its
+  tile and presents the last scene again (`request_present`), when the
+  window is visible and its last frame drew a sprite from that tile;
+  otherwise it returns `false` and the app notifies the view as before (a
+  hidden window draws nothing, so its animations stop).
+- `../gpui-ce-windows/src/directx_atlas.rs`: `rewrite` uploads over the
+  tile, updates whether it is opaque, and lists it with the removed tiles,
+  so damage tracking redraws where it shows (and only there).
+- `../gpui-ce-windows/src/damage.rs`: a removed or rewritten tile salts the
+  hash of the sprites drawing it with the frame it changed in, for as long
+  as a sprite draws it (`changed_tiles`). The salt was the current frame and
+  only in the frame of the change, so the next frame hashed the sprite
+  differently again: every frame after an animation's frame (a title bar
+  redraw, say) redrew the picture a second time.
+- `../gpui-ce-wgpu/src/wgpu_atlas.rs`: `rewrite` queues the upload, which
+  lands before the next frame draws (that renderer draws the whole window).
 
 ### Opacity groups, opt-in (2026-11-12)
 
