@@ -1588,6 +1588,15 @@ impl DamageTracker {
         // what it reads is this frame's, in draw order. That can reach another one's input,
         // and so can the boxes merging the redraw rectangles adds: the inputs are checked
         // against the merged rectangles until none is left half drawn.
+        //
+        // Hydra patch: and every rectangle that reaches a filter's box holds all its input.
+        // Each pass that reaches the box composites the filter there again, and its blur reads
+        // the whole input from the canvas, which outside the pass's rectangle holds finished
+        // pixels (the last frame's, or a pass drawn before it), the filter's own composite on
+        // top. A tooltip's rectangle over a corner of a frosted menu was a second pass beside
+        // the menu's input: it blurred the menu's finished pixels around it again, a darker box
+        // inside the menu. A rectangle that only reaches the input (a scrolled-in strip beside
+        // the box) composites nothing there and stays apart.
         let clip_and_cluster = |areas: Vec<Area>| {
             cluster(
                 areas
@@ -1602,20 +1611,35 @@ impl DamageTracker {
         let mut areas = clip_and_cluster(areas);
         let mut settled = false;
         for _ in 0..BACKDROP_ROUNDS {
-            let missing: Vec<Area> = self
-                .backdrops
-                .iter()
-                .map(|(_, input)| input.intersect(window))
-                .filter(|input| {
-                    areas.iter().any(|area| area.intersects(input))
-                        && !areas.iter().any(|area| area.contains(input))
-                })
-                .collect();
-            if missing.is_empty() {
+            let mut grew = false;
+            for (output, input) in &self.backdrops {
+                let input = input.intersect(window);
+                if !areas.iter().any(|area| area.intersects(&input)) {
+                    continue;
+                }
+                let held = areas.iter().any(|area| area.contains(&input));
+                let split = areas
+                    .iter()
+                    .any(|area| area.intersects(output) && !area.contains(&input));
+                if held && !split {
+                    continue;
+                }
+                // the input and every rectangle reaching the box, drawn as one
+                let mut whole = input;
+                areas.retain(|area| {
+                    let reaches = area.intersects(output);
+                    if reaches {
+                        whole = whole.union(*area);
+                    }
+                    !reaches
+                });
+                areas.push(whole);
+                grew = true;
+            }
+            if !grew {
                 settled = true;
                 break;
             }
-            areas.extend(missing);
             areas = clip_and_cluster(areas);
         }
         if !settled {
@@ -1955,6 +1979,12 @@ impl DamageTracker {
 
         for item in &self.items {
             if !item.area.intersects(&region) {
+                // Hydra patch: a backdrop filter beside the region that reads into it (a
+                // frosted panel next to a scrolled list) blurs pixels that just moved: draw it
+                // again (`diff` adds what it reads). Its blur kept the list's old pixels.
+                if item.reads.is_some_and(|reads| reads.intersects(&region)) {
+                    areas.push(item.area);
+                }
                 continue;
             }
             // moved with the content: its pixels are the shifted ones
