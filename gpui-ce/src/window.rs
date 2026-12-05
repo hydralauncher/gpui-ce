@@ -339,7 +339,7 @@ pub(crate) mod frame_stats {
                 format!(
                     "{short} {:.2}ms x{:.1}",
                     per_frame(*total),
-                    *calls as f64 / frames as f64
+                    *calls as f64 / frames.max(1) as f64
                 )
             })
             .collect();
@@ -353,7 +353,7 @@ pub(crate) mod frame_stats {
                     "{kind} {}:{} x{:.1}",
                     at.file(),
                     at.line(),
-                    **count as f64 / frames as f64
+                    **count as f64 / frames.max(1) as f64
                 )
             })
             .collect();

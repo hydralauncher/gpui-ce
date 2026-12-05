@@ -16,6 +16,21 @@ use gpui::{
 
 pub(crate) struct DirectXAtlas(Mutex<DirectXAtlasState>);
 
+/// Hydra patch: a polychrome tile's pixels are BGRA, four bytes each, alpha last.
+const POLYCHROME_BYTES_PER_PIXEL: usize = 4;
+const POLYCHROME_ALPHA_BYTE: usize = 3;
+const OPAQUE_ALPHA: u8 = u8::MAX;
+
+/// Hydra patch: whether `bytes`, the pixels of a tile of `kind`, are a picture with no
+/// transparent pixel ([`DirectXAtlas::is_opaque`]).
+fn is_opaque_picture(kind: AtlasTextureKind, bytes: &[u8]) -> bool {
+    matches!(kind, AtlasTextureKind::Polychrome)
+        && bytes.len() >= POLYCHROME_BYTES_PER_PIXEL
+        && bytes
+            .chunks_exact(POLYCHROME_BYTES_PER_PIXEL)
+            .all(|pixel| pixel[POLYCHROME_ALPHA_BYTE] == OPAQUE_ALPHA)
+}
+
 struct DirectXAtlasState {
     atlas: AtlasState<DirectXAtlasTextures>,
     glyph_cache: GlyphAtlasCache,
@@ -180,9 +195,7 @@ impl PlatformAtlas for DirectXAtlas {
         textures
             .texture(tile.texture_id)?
             .upload(&textures.device_context, tile.bounds, bytes);
-        let opaque = matches!(tile.texture_id.kind, AtlasTextureKind::Polychrome)
-            && bytes.chunks_exact(4).all(|pixel| pixel[3] == 255);
-        if opaque {
+        if is_opaque_picture(tile.texture_id.kind, bytes) {
             textures
                 .opaque_tiles
                 .insert((tile.texture_id, tile.tile_id.0));
@@ -212,11 +225,7 @@ impl AtlasBackend for DirectXAtlasTextures {
             .texture(tile.texture_id)
             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
         texture.upload(&self.device_context, tile.bounds, bytes);
-        // Hydra patch: four bytes a pixel, alpha last
-        if matches!(kind, AtlasTextureKind::Polychrome)
-            && bytes.len() >= 4
-            && bytes.chunks_exact(4).all(|pixel| pixel[3] == 255)
-        {
+        if is_opaque_picture(kind, bytes) {
             self.opaque_tiles.insert((tile.texture_id, tile.tile_id.0));
         }
         Ok(tile)

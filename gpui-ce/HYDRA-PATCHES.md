@@ -244,6 +244,10 @@ and each frame was a new atlas tile.
 - `../gpui-ce-windows/src/directx_atlas.rs`: `rewrite` uploads over the
   tile, updates whether it is opaque, and lists it with the removed tiles,
   so damage tracking redraws where it shows (and only there).
+  `is_opaque_picture` is the opacity test of `insert` and `rewrite`.
+- `../gpui-ce-windows/src/directx_renderer.rs`: with damage tracking off
+  (`GPUI_DISABLE_DAMAGE`), a frame drops the removed tiles: nothing reads
+  them, and a playing animation added one a frame.
 - `../gpui-ce-windows/src/damage.rs`: a removed or rewritten tile salts the
   hash of the sprites drawing it with the frame it changed in, for as long
   as a sprite draws it (`changed_tiles`). The salt was the current frame and

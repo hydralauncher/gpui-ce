@@ -1265,6 +1265,9 @@ impl DirectXRenderer {
                 &overlays,
             )
         } else {
+            // nothing reads them: a rewritten tile (an animation's frame) would add one per
+            // frame
+            drop(self.atlas.take_removed_tiles());
             Damage::Full
         };
         let frame = match damage {
