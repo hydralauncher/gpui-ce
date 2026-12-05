@@ -16,6 +16,21 @@ use gpui::{
 
 pub(crate) struct DirectXAtlas(Mutex<DirectXAtlasState>);
 
+/// Hydra patch: a polychrome tile's pixels are BGRA, four bytes each, alpha last.
+const POLYCHROME_BYTES_PER_PIXEL: usize = 4;
+const POLYCHROME_ALPHA_BYTE: usize = 3;
+const OPAQUE_ALPHA: u8 = u8::MAX;
+
+/// Hydra patch: whether `bytes`, the pixels of a tile of `kind`, are a picture with no
+/// transparent pixel ([`DirectXAtlas::is_opaque`]).
+fn is_opaque_picture(kind: AtlasTextureKind, bytes: &[u8]) -> bool {
+    matches!(kind, AtlasTextureKind::Polychrome)
+        && bytes.len() >= POLYCHROME_BYTES_PER_PIXEL
+        && bytes
+            .chunks_exact(POLYCHROME_BYTES_PER_PIXEL)
+            .all(|pixel| pixel[POLYCHROME_ALPHA_BYTE] == OPAQUE_ALPHA)
+}
+
 struct DirectXAtlasState {
     atlas: AtlasState<DirectXAtlasTextures>,
     glyph_cache: GlyphAtlasCache,
@@ -165,6 +180,35 @@ impl PlatformAtlas for DirectXAtlas {
         state.glyph_cache.remove(key);
         state.atlas.remove(key);
     }
+
+    fn tile(&self, key: &AtlasKey) -> Option<AtlasTile> {
+        self.0.lock().atlas.get(key)
+    }
+
+    fn rewrite(&self, key: &AtlasKey, size: Size<DevicePixels>, bytes: &[u8]) -> Option<AtlasTile> {
+        let mut state = self.0.lock();
+        let tile = state.atlas.get(key)?;
+        if tile.bounds.size != size || key.texture_kind().validate_upload(size, bytes).is_err() {
+            return None;
+        }
+        let textures = &mut state.atlas.backend;
+        textures
+            .texture(tile.texture_id)?
+            .upload(&textures.device_context, tile.bounds, bytes);
+        if is_opaque_picture(tile.texture_id.kind, bytes) {
+            textures
+                .opaque_tiles
+                .insert((tile.texture_id, tile.tile_id.0));
+        } else {
+            textures
+                .opaque_tiles
+                .remove(&(tile.texture_id, tile.tile_id.0));
+        }
+        // the tile shows other pixels now, as a removed tile's id does when it comes back:
+        // damage tracking redraws what draws it
+        textures.removed_tiles.push(tile);
+        Some(tile)
+    }
 }
 
 impl AtlasBackend for DirectXAtlasTextures {
@@ -181,11 +225,7 @@ impl AtlasBackend for DirectXAtlasTextures {
             .texture(tile.texture_id)
             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
         texture.upload(&self.device_context, tile.bounds, bytes);
-        // Hydra patch: four bytes a pixel, alpha last
-        if matches!(kind, AtlasTextureKind::Polychrome)
-            && bytes.len() >= 4
-            && bytes.chunks_exact(4).all(|pixel| pixel[3] == 255)
-        {
+        if is_opaque_picture(kind, bytes) {
             self.opaque_tiles.insert((tile.texture_id, tile.tile_id.0));
         }
         Ok(tile)

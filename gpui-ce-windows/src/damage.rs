@@ -1417,8 +1417,14 @@ pub(crate) struct DamageTracker {
     /// The last frame's and this frame's top-level items (scroll detection).
     previous_items: Vec<Item>,
     items: Vec<Item>,
-    /// Atlas tiles removed since the last frame (texture index, texture kind, tile id).
-    removed_tiles: collections::FxHashSet<(u32, u32, u32)>,
+    /// Hydra patch: atlas tiles (texture index, texture kind, tile id) whose pixels changed:
+    /// removed (the id can come back for other pixels) or rewritten in place
+    /// (`PlatformAtlas::rewrite`). Each holds the frame it changed in, hashed into the
+    /// sprites drawing it, and the last frame that drew it (kept while drawn). A sprite
+    /// whose tile changed hashes differently from then on, so it is redrawn in that frame
+    /// only: salting only the frame of the change redrew it again in the next one, twice
+    /// per frame of an animation.
+    changed_tiles: collections::FxHashMap<(u32, u32, u32), (u64, std::cell::Cell<u64>)>,
     /// Scratch, reused across frames.
     backdrops: Vec<(Area, Area)>,
     groups_reading_backdrop: Vec<Area>,
@@ -1446,7 +1452,7 @@ impl DamageTracker {
             frame: 0,
             previous_items: Vec::new(),
             items: Vec::new(),
-            removed_tiles: Default::default(),
+            changed_tiles: Default::default(),
             backdrops: Vec::new(),
             groups_reading_backdrop: Vec::new(),
             stack: Vec::new(),
@@ -1462,8 +1468,8 @@ impl DamageTracker {
     }
 
     /// The damage of `scene` against the last frame computed here. `atlas_removals`: times the
-    /// atlas was cleared; `removed_tiles`: atlas tiles removed since the last frame (a sprite
-    /// drawing one of their ids may show other pixels). `software`: WARP (rectangles merge
+    /// atlas was cleared; `removed_tiles`: atlas tiles removed or rewritten since the last
+    /// frame (a sprite drawing one of their ids may show other pixels). `software`: WARP (rectangles merge
     /// sooner). `skip_backdrops`: backdrop filters aren't drawn, so they read nothing.
     pub(crate) fn compute(
         &mut self,
@@ -1499,9 +1505,13 @@ impl DamageTracker {
         if was_valid && !self.valid && reason == "first frame or invalidated" {
             reason = "resized";
         }
-        self.removed_tiles.clear();
-        self.removed_tiles.extend(removed_tiles.iter().map(tile_id));
         self.frame = self.frame.wrapping_add(1);
+        for tile in removed_tiles {
+            self.changed_tiles.insert(
+                tile_id(tile),
+                (self.frame, std::cell::Cell::new(self.frame)),
+            );
+        }
         self.current.fill(Hash::SEED);
         self.items.clear();
         self.backdrops.clear();
@@ -1511,6 +1521,11 @@ impl DamageTracker {
         self.skip_quads.extend_from_slice(overlays);
 
         self.hash_scene(scene, skip_backdrops);
+        // a changed tile no sprite drew this frame is forgotten: when one draws it again, its
+        // area changes anyway
+        let frame = self.frame;
+        self.changed_tiles
+            .retain(|_, (_, drawn)| drawn.get() == frame);
 
         let valid = std::mem::replace(&mut self.valid, true);
         std::mem::swap(&mut self.previous, &mut self.current);
@@ -2440,10 +2455,12 @@ impl DamageTracker {
     /// A sprite drawing an atlas tile removed since the last frame hashes differently every
     /// frame: its id may now hold other pixels.
     fn salt(&self, hash: Hash, tile: &gpui::AtlasTile) -> Hash {
-        if self.removed_tiles.contains(&tile_id(tile)) {
-            hash.u64(self.frame)
-        } else {
-            hash
+        match self.changed_tiles.get(&tile_id(tile)) {
+            Some((changed, drawn)) => {
+                drawn.set(self.frame);
+                hash.u64(*changed)
+            }
+            None => hash,
         }
     }
 
