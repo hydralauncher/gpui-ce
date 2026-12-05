@@ -39,7 +39,7 @@ use windows::{
 use windows_061::core::Interface as _;
 
 use crate::damage::{
-    Area, Damage, DamageTracker, Frame, MAX_RECTS, QuadCut, ShadowCut, Shift, backdrop_input,
+    Area, Damage, DamageTracker, Frame, MAX_RECTS, QuadCut, ShadowCut, Shift, backdrop_output,
     composited_overlays, group_output, monochrome_area, occluding_order, occlusion_pieces,
     overlay_hash, path_area, polychrome_area, quad_area, quad_cuts, reads_flat_color, shadow_area,
     shadow_cuts, subpixel_area, underline_area, visible_runs, visible_runs_inside,
@@ -1901,10 +1901,12 @@ impl DirectXRenderer {
                     let (current_rtv, current_srv) = targets.current();
                     let result = (|| {
                         for filter in &scene.backdrop_filters[range.clone()] {
-                            // Hydra patch: one that reads nothing redrawn keeps its composite.
+                            // Hydra patch: one whose box this pass doesn't reach keeps its
+                            // composite (the composite is scissored to the pass; a pass that
+                            // reaches the box holds all the filter reads, see `damage`).
                             if partial
                                 && self.isolated_depth == 0
-                                && !backdrop_input(filter).intersects(&frame_area)
+                                && !backdrop_output(filter).intersects(&frame_area)
                             {
                                 continue;
                             }

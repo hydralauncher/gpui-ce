@@ -598,7 +598,17 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
     damage adds that input, so what it reads is drawn again in order. One
     that touches nothing redrawn is skipped. Since 2026-12-02 the inputs are
     checked against the merged rectangles too (a merge can reach into an
-    input), until no input is left half drawn. A group holding a backdrop
+    input), until no input is left half drawn. Since 2026-12-05 every
+    rectangle that reaches a filter's box is drawn as one with its input:
+    each pass that reaches the box blurs the whole input from the canvas,
+    where the rest of the window holds finished pixels, the filter's own
+    composite on top (a tooltip's rectangle over the corner of Hydra Neo's
+    frosted sort menu, a second pass beside the menu's input, blurred the
+    menu again there: a darker box inside the menu; so did a hovered cover
+    beside it). A rectangle that reaches only the input stays apart, and the
+    renderer draws a filter only in the passes that reach its box (before,
+    in every pass that reached its input, where the composite was scissored
+    away). A group holding a backdrop
     filter redraws the whole window when damaged anywhere it draws or its
     filter reads (until 2026-12-02 only where it draws);
   - an inset shadow is hashed over its element, where the shader draws it
@@ -643,7 +653,11 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
     is its box and three times the blur radius around it, plus a few pixels for
     the downsample and the bilinear samples; until 2026-12-01 it was taken
     three times that wide, so a column of frosted badges a row apart read each
-    other and all of them were blurred again whenever one was). An outer shadow
+    other and all of them were blurred again whenever one was). Since
+    2026-12-05 a backdrop filter outside the region that reads into it (a
+    frosted panel beside a scrolled list) is drawn again too: it was skipped
+    as outside the region, and its edge kept blurring the list's old pixels
+    until something else redrew it. An outer shadow
     that stayed put is drawn again only outside its element (it paints
     nothing inside): a settings panel's shadow reached over the whole page;
   - the canvas is copied into the swap chain's buffer: only what changed
@@ -755,7 +769,11 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
   whose only change is an overlay (a fade tweening) draws nothing into the
   canvas. When marked quads stay but stop qualifying (a menu opens over
   them), or start qualifying, everything is redrawn once; when they come or
-  go, nothing is (the canvas never held them). Other renderers, and WARP with
+  go, nothing is (the canvas never held them). A backdrop filter that only
+  reads under an overlay (its box a few pixels away) blurs the canvas
+  without it, a shade lighter there than on a GPU; counting what filters
+  read would stop the overlays whenever a frosted badge scrolls past the
+  fade. Other renderers, and WARP with
   damage tracking off, draw them in place like any quad. On the library in the
   VM, the 42 px fade under the title bar was most of each scroll frame's work.
 
