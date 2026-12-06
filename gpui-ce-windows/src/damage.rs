@@ -1427,8 +1427,14 @@ pub(crate) struct DamageTracker {
     /// The last frame's and this frame's top-level items (scroll detection).
     previous_items: Vec<Item>,
     items: Vec<Item>,
-    /// Atlas tiles removed since the last frame (texture index, texture kind, tile id).
-    removed_tiles: collections::FxHashSet<(u32, u32, u32)>,
+    /// Hydra patch: atlas tiles (texture index, texture kind, tile id) whose pixels changed:
+    /// removed (the id can come back for other pixels) or rewritten in place
+    /// (`PlatformAtlas::rewrite`). Each holds the frame it changed in, hashed into the
+    /// sprites drawing it, and the last frame that drew it (kept while drawn). A sprite
+    /// whose tile changed hashes differently from then on, so it is redrawn in that frame
+    /// only: salting only the frame of the change redrew it again in the next one, twice
+    /// per frame of an animation.
+    changed_tiles: collections::FxHashMap<(u32, u32, u32), (u64, std::cell::Cell<u64>)>,
     /// Scratch, reused across frames.
     backdrops: Vec<(Area, Area)>,
     groups_reading_backdrop: Vec<Area>,
@@ -1456,7 +1462,7 @@ impl DamageTracker {
             frame: 0,
             previous_items: Vec::new(),
             items: Vec::new(),
-            removed_tiles: Default::default(),
+            changed_tiles: Default::default(),
             backdrops: Vec::new(),
             groups_reading_backdrop: Vec::new(),
             stack: Vec::new(),
@@ -1472,8 +1478,8 @@ impl DamageTracker {
     }
 
     /// The damage of `scene` against the last frame computed here. `atlas_removals`: times the
-    /// atlas was cleared; `removed_tiles`: atlas tiles removed since the last frame (a sprite
-    /// drawing one of their ids may show other pixels). `software`: WARP (rectangles merge
+    /// atlas was cleared; `removed_tiles`: atlas tiles removed or rewritten since the last
+    /// frame (a sprite drawing one of their ids may show other pixels). `software`: WARP (rectangles merge
     /// sooner). `skip_backdrops`: backdrop filters aren't drawn, so they read nothing.
     pub(crate) fn compute(
         &mut self,
@@ -1509,9 +1515,13 @@ impl DamageTracker {
         if was_valid && !self.valid && reason == "first frame or invalidated" {
             reason = "resized";
         }
-        self.removed_tiles.clear();
-        self.removed_tiles.extend(removed_tiles.iter().map(tile_id));
         self.frame = self.frame.wrapping_add(1);
+        for tile in removed_tiles {
+            self.changed_tiles.insert(
+                tile_id(tile),
+                (self.frame, std::cell::Cell::new(self.frame)),
+            );
+        }
         self.current.fill(Hash::SEED);
         self.items.clear();
         self.backdrops.clear();
@@ -1521,6 +1531,11 @@ impl DamageTracker {
         self.skip_quads.extend_from_slice(overlays);
 
         self.hash_scene(scene, skip_backdrops);
+        // a changed tile no sprite drew this frame is forgotten: when one draws it again, its
+        // area changes anyway
+        let frame = self.frame;
+        self.changed_tiles
+            .retain(|_, (_, drawn)| drawn.get() == frame);
 
         let valid = std::mem::replace(&mut self.valid, true);
         std::mem::swap(&mut self.previous, &mut self.current);
@@ -1607,6 +1622,15 @@ impl DamageTracker {
         // what it reads is this frame's, in draw order. That can reach another one's input,
         // and so can the boxes merging the redraw rectangles adds: the inputs are checked
         // against the merged rectangles until none is left half drawn.
+        //
+        // Hydra patch: and every rectangle that reaches a filter's box holds all its input.
+        // Each pass that reaches the box composites the filter there again, and its blur reads
+        // the whole input from the canvas, which outside the pass's rectangle holds finished
+        // pixels (the last frame's, or a pass drawn before it), the filter's own composite on
+        // top. A tooltip's rectangle over a corner of a frosted menu was a second pass beside
+        // the menu's input: it blurred the menu's finished pixels around it again, a darker box
+        // inside the menu. A rectangle that only reaches the input (a scrolled-in strip beside
+        // the box) composites nothing there and stays apart.
         let clip_and_cluster = |areas: Vec<Area>| {
             cluster(
                 areas
@@ -1621,20 +1645,35 @@ impl DamageTracker {
         let mut areas = clip_and_cluster(areas);
         let mut settled = false;
         for _ in 0..BACKDROP_ROUNDS {
-            let missing: Vec<Area> = self
-                .backdrops
-                .iter()
-                .map(|(_, input)| input.intersect(window))
-                .filter(|input| {
-                    areas.iter().any(|area| area.intersects(input))
-                        && !areas.iter().any(|area| area.contains(input))
-                })
-                .collect();
-            if missing.is_empty() {
+            let mut grew = false;
+            for (output, input) in &self.backdrops {
+                let input = input.intersect(window);
+                if !areas.iter().any(|area| area.intersects(&input)) {
+                    continue;
+                }
+                let held = areas.iter().any(|area| area.contains(&input));
+                let split = areas
+                    .iter()
+                    .any(|area| area.intersects(output) && !area.contains(&input));
+                if held && !split {
+                    continue;
+                }
+                // the input and every rectangle reaching the box, drawn as one
+                let mut whole = input;
+                areas.retain(|area| {
+                    let reaches = area.intersects(output);
+                    if reaches {
+                        whole = whole.union(*area);
+                    }
+                    !reaches
+                });
+                areas.push(whole);
+                grew = true;
+            }
+            if !grew {
                 settled = true;
                 break;
             }
-            areas.extend(missing);
             areas = clip_and_cluster(areas);
         }
         if !settled {
@@ -1984,6 +2023,12 @@ impl DamageTracker {
 
         for item in &self.items {
             if !item.area.intersects(&region) {
+                // Hydra patch: a backdrop filter beside the region that reads into it (a
+                // frosted panel next to a scrolled list) blurs pixels that just moved: draw it
+                // again (`diff` adds what it reads). Its blur kept the list's old pixels.
+                if item.reads.is_some_and(|reads| reads.intersects(&region)) {
+                    areas.push(item.area);
+                }
                 continue;
             }
             // moved with the content: its pixels are the shifted ones
@@ -2439,10 +2484,12 @@ impl DamageTracker {
     /// A sprite drawing an atlas tile removed since the last frame hashes differently every
     /// frame: its id may now hold other pixels.
     fn salt(&self, hash: Hash, tile: &gpui::AtlasTile) -> Hash {
-        if self.removed_tiles.contains(&tile_id(tile)) {
-            hash.u64(self.frame)
-        } else {
-            hash
+        match self.changed_tiles.get(&tile_id(tile)) {
+            Some((changed, drawn)) => {
+                drawn.set(self.frame);
+                hash.u64(*changed)
+            }
+            None => hash,
         }
     }
 

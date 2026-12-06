@@ -187,6 +187,21 @@ impl PlatformAtlas for WgpuAtlas {
             }
         }
     }
+
+    fn tile(&self, key: &AtlasKey) -> Option<AtlasTile> {
+        self.0.lock().tiles_by_key.get(key).copied()
+    }
+
+    fn rewrite(&self, key: &AtlasKey, size: Size<DevicePixels>, bytes: &[u8]) -> Option<AtlasTile> {
+        let mut lock = self.0.lock();
+        let tile = *lock.tiles_by_key.get(key)?;
+        if tile.bounds.size != size || key.texture_kind().validate_upload(size, bytes).is_err() {
+            return None;
+        }
+        // uploads run in order before the next frame: this one lands over the tile's pixels
+        lock.upload_texture(tile.texture_id, tile.bounds, bytes);
+        Some(tile)
+    }
 }
 
 impl WgpuAtlasState {

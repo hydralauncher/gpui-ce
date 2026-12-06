@@ -36,7 +36,9 @@ Patches:
   It also lists what asked for those frames: the call sites of
   `request_animation_frame`, `on_next_frame`, `refresh` and `notify`
   (`#[track_caller]` on them and on `App`'s `notify`), with how many times
-  per frame, so a window that never settles names its cause.
+  per frame, so a window that never settles names its cause. Frames that
+  only presented the last scene again (`request_present`) are counted
+  apart, with their present times ("presents only").
 
 ### Element transforms and edge masks (2026-11-11)
 
@@ -211,6 +213,49 @@ Limits, by design or left for later:
   is inside the content mask. The app's animations (`anim_image.rs`, frames
   decoded while they play) stop advancing and decoding off screen, as a
   browser does. `None` while the image lays out and outside `img`.
+
+### Animation frames share an atlas tile (2026-12-05)
+
+The app's animations (`anim_image.rs`) made each frame its own
+`RenderImage` and notified the view drawing it when the next one was due.
+GPUI draws a notified view's parents too, so a profile banner rebuilt the
+whole page (render, layout, paint) for each of its frames (17 a second),
+and each frame was a new atlas tile.
+
+- `src/assets.rs`: `RenderImage::sharing_tile(tile)` makes an image draw
+  from the atlas tile `tile` (a new id from `RenderImage::new_shared_tile`)
+  instead of a tile of its own; `tile_id()` and `shares_tile()` say which.
+  `release_shared_tile(tile)` queues the tile for removal from every
+  window's atlas, as a dropped image's tiles are. An image sharing a tile
+  isn't queued when it drops: it never had a tile of its own.
+- `src/platform.rs`: `PlatformAtlas::tile(key)` (the tile, no upload) and
+  `PlatformAtlas::rewrite(key, size, bytes)`, which writes a picture of the
+  same size over a tile's pixels where it is. Both default to `None` (the
+  Metal and headless atlases), and `AtlasState::get`.
+- `src/window.rs`: `paint_image` keys an image sharing a tile by the tile,
+  and rewrites the tile when it holds another of its images
+  (`shared_tiles`, per window; removed and inserted again where the atlas
+  can't rewrite); `drop_image` on such an image drops the shared tile.
+  `Window::show_shared_frame(image)` writes `image` over its
+  tile and presents the last scene again (`request_present`), when the
+  window is visible and its last frame drew a sprite from that tile;
+  otherwise it returns `false` and the app notifies the view as before (a
+  hidden window draws nothing, so its animations stop).
+- `../gpui-ce-windows/src/directx_atlas.rs`: `rewrite` uploads over the
+  tile, updates whether it is opaque, and lists it with the removed tiles,
+  so damage tracking redraws where it shows (and only there).
+  `is_opaque_picture` is the opacity test of `insert` and `rewrite`.
+- `../gpui-ce-windows/src/directx_renderer.rs`: with damage tracking off
+  (`GPUI_DISABLE_DAMAGE`), a frame drops the removed tiles: nothing reads
+  them, and a playing animation added one a frame.
+- `../gpui-ce-windows/src/damage.rs`: a removed or rewritten tile salts the
+  hash of the sprites drawing it with the frame it changed in, for as long
+  as a sprite draws it (`changed_tiles`). The salt was the current frame and
+  only in the frame of the change, so the next frame hashed the sprite
+  differently again: every frame after an animation's frame (a title bar
+  redraw, say) redrew the picture a second time.
+- `../gpui-ce-wgpu/src/wgpu_atlas.rs`: `rewrite` queues the upload, which
+  lands before the next frame draws (that renderer draws the whole window).
 
 ### Opacity groups, opt-in (2026-11-12)
 
@@ -598,7 +643,17 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
     damage adds that input, so what it reads is drawn again in order. One
     that touches nothing redrawn is skipped. Since 2026-12-02 the inputs are
     checked against the merged rectangles too (a merge can reach into an
-    input), until no input is left half drawn. A group holding a backdrop
+    input), until no input is left half drawn. Since 2026-12-05 every
+    rectangle that reaches a filter's box is drawn as one with its input:
+    each pass that reaches the box blurs the whole input from the canvas,
+    where the rest of the window holds finished pixels, the filter's own
+    composite on top (a tooltip's rectangle over the corner of Hydra Neo's
+    frosted sort menu, a second pass beside the menu's input, blurred the
+    menu again there: a darker box inside the menu; so did a hovered cover
+    beside it). A rectangle that reaches only the input stays apart, and the
+    renderer draws a filter only in the passes that reach its box (before,
+    in every pass that reached its input, where the composite was scissored
+    away). A group holding a backdrop
     filter redraws the whole window when damaged anywhere it draws or its
     filter reads (until 2026-12-02 only where it draws);
   - an inset shadow is hashed over its element, where the shader draws it
@@ -647,7 +702,11 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
     is its box and three times the blur radius around it, plus a few pixels for
     the downsample and the bilinear samples; until 2026-12-01 it was taken
     three times that wide, so a column of frosted badges a row apart read each
-    other and all of them were blurred again whenever one was). An outer shadow
+    other and all of them were blurred again whenever one was). Since
+    2026-12-05 a backdrop filter outside the region that reads into it (a
+    frosted panel beside a scrolled list) is drawn again too: it was skipped
+    as outside the region, and its edge kept blurring the list's old pixels
+    until something else redrew it. An outer shadow
     that stayed put is drawn again only outside its element (it paints
     nothing inside): a settings panel's shadow reached over the whole page;
   - the canvas is copied into the swap chain's buffer: only what changed
@@ -759,7 +818,11 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
   whose only change is an overlay (a fade tweening) draws nothing into the
   canvas. When marked quads stay but stop qualifying (a menu opens over
   them), or start qualifying, everything is redrawn once; when they come or
-  go, nothing is (the canvas never held them). Other renderers, and WARP with
+  go, nothing is (the canvas never held them). A backdrop filter that only
+  reads under an overlay (its box a few pixels away) blurs the canvas
+  without it, a shade lighter there than on a GPU; counting what filters
+  read would stop the overlays whenever a frosted badge scrolls past the
+  fade. Other renderers, and WARP with
   damage tracking off, draw them in place like any quad. On the library in the
   VM, the 42 px fade under the title bar was most of each scroll frame's work.
 
