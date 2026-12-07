@@ -1392,14 +1392,6 @@ impl Item {
             reads: None,
         }
     }
-
-    /// The parts of its box outside its uniform inside (corners and borders).
-    fn edges(&self) -> SmallVec<[Area; 4]> {
-        match self.uniform {
-            Some(inside) => self.area.minus(inside),
-            None => SmallVec::from_slice(&[self.area]),
-        }
-    }
 }
 
 struct OpenGroup {
@@ -1897,6 +1889,8 @@ impl DamageTracker {
         // shift redraws only what stayed, and no shift redraws all that moved.
         let (mut moved, mut stayed) = (0u32, 0u32);
         let (mut moved_area, mut stayed_area) = (0.0f64, 0.0f64);
+        let shift = dy as f32;
+        let shifted = region.offset_y(-shift).intersect(region).offset_y(shift);
         for item in self
             .items
             .iter()
@@ -1907,20 +1901,36 @@ impl DamageTracker {
             };
             let distance = |index: &usize| item.y - self.previous_items[*index].y;
             let size = item.area.intersect(region).size();
-            if previous.iter().any(|index| distance(index).abs() < 0.01) {
-                stayed += 1;
-                // what a shift draws of it again: a solid fill only its corners and borders,
-                // an outer shadow only outside its element
-                let hidden = item.uniform.or(item.hole).map_or(0.0, |inside| {
-                    inside.intersect(item.area).intersect(region).size()
-                });
-                stayed_area += (size - hidden).max(0.0);
-            } else if previous
+            // Hydra patch: moved first, as `shift_damage` matches it: identical cards a whole
+            // number of rows apart also match the one that was where this one is now, and
+            // counted as staying when the scroll covered whole rows
+            if previous
                 .iter()
-                .any(|index| (distance(index) - dy as f32).abs() < 0.01)
+                .any(|index| (distance(index) - shift).abs() < 0.01)
             {
                 moved += 1;
                 moved_area += size;
+            } else if previous.iter().any(|index| distance(index).abs() < 0.01) {
+                stayed += 1;
+                // what a shift draws of it again: a solid fill its box and that box `dy` away,
+                // but where its plain inside overlaps itself `dy` away, in the shifted pixels
+                // (`shift_damage`); an outer shadow only outside its element
+                stayed_area += match item.uniform {
+                    Some(inside) => {
+                        let away = item.area.offset_y(shift);
+                        let kept = inside.intersect(inside.offset_y(shift));
+                        let painted = item.area.intersect(shifted).size()
+                            + away.intersect(shifted).size()
+                            - item.area.intersect(away).intersect(shifted).size();
+                        (painted - kept.intersect(shifted).size()).max(0.0)
+                    }
+                    None => {
+                        let hidden = item.hole.map_or(0.0, |hole| {
+                            hole.intersect(item.area).intersect(region).size()
+                        });
+                        (size - hidden).max(0.0)
+                    }
+                };
             }
         }
         let _ = stayed;
@@ -2082,8 +2092,13 @@ impl DamageTracker {
                     continue;
                 }
             }
-            // a fill that stayed put: only its corners and borders differ from shifted pixels
-            if item.uniform.is_some() {
+            // a fill that stayed put: a shifted pixel is right where it is the fill's plain inside
+            // both now and `dy` away last frame. Hydra patch: the rest of its box and its old box
+            // is drawn again, not only its corners and borders: where a fill's top or bottom edge
+            // lies inside the region (a toolbar over a list), the pixels a shift moves across
+            // that edge are the fill's on one side and the content's on the other. Each scroll
+            // frame carried a strip of the toolbar's pixels down the list.
+            if let Some(inside) = item.uniform {
                 let found = by_place.get(&place(item.key, item.y)).and_then(|list| {
                     list.iter()
                         .copied()
@@ -2092,12 +2107,17 @@ impl DamageTracker {
                 if let Some(found) = found {
                     used[found] = true;
                     let old = &self.previous_items[found];
-                    areas.extend(item.edges().into_iter().map(|edge| edge.intersect(shifted)));
-                    areas.extend(
-                        old.edges()
-                            .into_iter()
-                            .map(|edge| edge.offset_y(dy).intersect(shifted)),
-                    );
+                    let kept = old.uniform.map_or(Area::EMPTY, |old_inside| {
+                        inside.intersect(old_inside.offset_y(dy))
+                    });
+                    for painted in [item.area, old.area.offset_y(dy)] {
+                        areas.extend(
+                            painted
+                                .minus(kept)
+                                .into_iter()
+                                .map(|part| part.intersect(shifted)),
+                        );
+                    }
                     continue;
                 }
             }
