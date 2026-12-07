@@ -686,8 +686,15 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
     frame in five, and those frames redrew half the window). Then only these are
     drawn: the strip scrolled into view; anything that didn't just move
     (fixed overlays, scrollbars, changed items) where it is and where its
-    old pixels moved; for a solid fill that stayed put (a panel), only its
-    corners and borders. A primitive matches its last frame's self by
+    old pixels moved; for a solid fill that stayed put (a panel), its box
+    and its old box, except where its plain inside overlaps itself the
+    scroll distance away (until 2026-12-07 only its corners and borders: a
+    toolbar over a list has its bottom edge inside the region, and every
+    frame of a scroll up carried a strip of the toolbar's pixels down the
+    list). Since 2026-12-07 the area count takes a primitive that matches
+    both a moved one and one where it is now as moved, as the shift does
+    (identical cards a whole number of rows apart counted as staying when
+    the scroll covered whole rows). A primitive matches its last frame's self by
     everything but its vertical position and clip (transformed and rotated
     ones never match; a vector path by its vertices from its box's top, since
     2026-12-01: until then every path in a scrolled region was drawn again
