@@ -443,6 +443,19 @@ the GPU as NV12; this does the same.
   Hydra's game page re-rendered (render, layout, paint of the whole page) for
   every trailer frame: the process went from 24% to 9% of a core.
 
+### Hover styles follow the hit test in every pass (2026-12-08)
+
+- `src/elements/div.rs` (`compute_style_internal`): when the hitbox is
+  known (prepaint, paint), the element's stored hover state (`element`, and
+  `group` for a group hover) follows the hit test. That stored state only
+  changed on mouse moves, and the layout pass reads it, so after content
+  scrolled under a still pointer the layout pass styled an element as not
+  hovered and paint styled it as hovered. With `.transitions()` on the
+  hovered property, the transition was retargeted twice a frame and asked
+  for a frame on every vsync until the mouse moved: a Rankings row under the
+  pointer after a wheel scroll drew at the display's refresh rate (Hydra
+  LBX-1612).
+
 ## gpui_ce_render 0.3.0 (`../gpui-ce-render`)
 
 The crates.io release (src, build.rs, Cargo.toml), used through
