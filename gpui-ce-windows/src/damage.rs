@@ -20,7 +20,7 @@
 //! group's children paint untransformed). A backdrop filter reads what is under it within its
 //! blur's reach, so damage touching that reach takes in the whole reach, which is then drawn
 //! again in order. Surfaces (video) are damaged every frame: their pixels change without the
-//! scene changing.
+//! scene changing, except bitmaps (`WindowsBitmapSlot`), which say which pixels changed.
 
 use std::ops::Range;
 
@@ -641,11 +641,42 @@ fn occluders(scene: &Scene, target: &Area) -> Vec<(gpui::DrawOrder, Area)> {
                     }
                 }
             }
+            // Hydra patch: an opaque bitmap (a web page) hides the page and panel
+            // backgrounds under it, as an opaque quad does.
+            RenderCommand::Batch(PrimitiveBatch::Surfaces(range)) if depth == 0 => {
+                for surface in &scene.surfaces[range.clone()] {
+                    if let Some(inside) = opaque_surface_inside(surface)
+                        && inside.intersects(target)
+                    {
+                        occluders.push((surface.order, inside));
+                    }
+                }
+            }
             _ => {}
         }
     }
     occluders.sort_by(|a, b| b.0.cmp(&a.0));
     occluders
+}
+
+/// Hydra patch: where an opaque bitmap surface hides what is under it: drawn square, unfaded
+/// and at full opacity, it fills every pixel whose center is inside its bounds and its
+/// content mask (no antialiased edge).
+fn opaque_surface_inside(surface: &gpui::PaintSurface) -> Option<Area> {
+    let gpui::SurfaceSource::WindowsBitmap(slot) = &surface.source else {
+        return None;
+    };
+    let r = &surface.corner_radii;
+    if surface.opacity < 1.0
+        || r.top_left.0 + r.top_right.0 + r.bottom_left.0 + r.bottom_right.0 > 0.0
+        || fades(&surface.content_mask)
+        || !slot.hides_below()
+    {
+        return None;
+    }
+    let inside =
+        Area::from_bounds(surface.bounds).intersect(Area::from_bounds(surface.content_mask.bounds));
+    (!inside.is_empty()).then_some(inside)
 }
 
 /// The draw order of the last of `occluders` that covers all of `place`, or 0.
@@ -2439,6 +2470,35 @@ impl DamageTracker {
                     let area = Area::from_bounds(surface.bounds)
                         .dilate(EDGE_SLACK)
                         .intersect(Area::from_bounds(surface.content_mask.bounds));
+                    // Hydra patch: a bitmap says what changed. The picture is one item that
+                    // changes only with its size and place; what changed since the last frame
+                    // is a second item, over just those pixels.
+                    if let gpui::SurfaceSource::WindowsBitmap(slot) = &surface.source {
+                        let (generation, changed, width, height) = slot.take_damage();
+                        let hash = Hash::new(8)
+                            .u64(slot.id())
+                            .u64(((width as u64) << 32) | height as u64)
+                            .bounds(&surface.bounds)
+                            .f32(surface.opacity);
+                        self.add(hash, area, Item::fixed(hash.0, area));
+                        if let Some(rect) = changed.filter(|_| width > 0 && height > 0) {
+                            let sx = surface.bounds.size.width.0 / width as f32;
+                            let sy = surface.bounds.size.height.0 / height as f32;
+                            let x0 = surface.bounds.origin.x.0 + rect.x as f32 * sx;
+                            let y0 = surface.bounds.origin.y.0 + rect.y as f32 * sy;
+                            let changed = Area::new(
+                                x0,
+                                y0,
+                                x0 + rect.width as f32 * sx,
+                                y0 + rect.height as f32 * sy,
+                            )
+                            .dilate(EDGE_SLACK)
+                            .intersect(area);
+                            let hash = Hash::new(12).u64(slot.id()).u64(generation);
+                            self.add(hash, changed, Item::fixed(hash.0, changed));
+                        }
+                        continue;
+                    }
                     // the frame counter: a surface's pixels change without the scene changing
                     let hash = Hash::new(8)
                         .u64(self.frame)

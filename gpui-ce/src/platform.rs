@@ -29,6 +29,10 @@ pub use windows_screen_capture::WindowsScreenCaptureFrame;
 mod windows_video_frame;
 #[cfg(target_os = "windows")]
 pub use windows_video_frame::{VideoColorSpace, WindowsVideoFrame, WindowsVideoSlot};
+#[cfg(target_os = "windows")]
+mod windows_bitmap;
+#[cfg(target_os = "windows")]
+pub use windows_bitmap::{BitmapRect, BitmapState, SharedBitmap, WindowsBitmapSlot};
 
 #[cfg(all(target_os = "windows", feature = "screen-capture"))]
 pub(crate) type PlatformScreenCaptureFrame = WindowsScreenCaptureFrame;

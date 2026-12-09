@@ -474,6 +474,8 @@ struct DirectXResources {
     // Hydra patch: shared video textures opened on this device, by `WindowsVideoFrame::id`.
     // A player rotates a small pool, so entries stay while they were drawn recently.
     video_textures: FxHashMap<u64, CachedVideoTexture>,
+    // Hydra patch: textures of `WindowsBitmapSlot`s, by `WindowsBitmapSlot::id`.
+    bitmap_textures: FxHashMap<u64, CachedBitmapTexture>,
     // Frames rendered, the clock for `CachedVideoTexture::last_drawn`.
     rendered_frames: u64,
 
@@ -496,6 +498,231 @@ struct CachedVideoTexture {
     luma: Option<ID3D11ShaderResourceView>,
     chroma: Option<ID3D11ShaderResourceView>,
     last_drawn: u64,
+}
+
+/// Hydra patch: the texture of a `SurfaceSource::WindowsBitmap`, updated where it changed.
+struct CachedBitmapTexture {
+    texture: ID3D11Texture2D,
+    srv: Option<ID3D11ShaderResourceView>,
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    /// The producer's shared texture (`gpui::SharedBitmap`), opened on this device, by id.
+    source: Option<(u64, ID3D11Texture2D, IDXGIKeyedMutex)>,
+    last_drawn: u64,
+}
+
+/// How long a draw waits for a bitmap's producer to release its shared texture.
+const SHARED_BITMAP_WAIT_MS: u32 = 50;
+
+/// Hydra patch: `slot`'s texture on this device, with what changed since the last draw
+/// uploaded (all of it for a new texture). `None` while the slot is empty.
+fn upload_bitmap(
+    device: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    cache: &mut FxHashMap<u64, CachedBitmapTexture>,
+    slot: &gpui::WindowsBitmapSlot,
+    frame: u64,
+) -> Result<Option<Option<ID3D11ShaderResourceView>>> {
+    let mut state = slot.lock();
+    let (width, height) = (state.width, state.height);
+    if let Some(shared) = state.shared.clone() {
+        return copy_shared_bitmap(device, ctx, cache, slot.id(), &mut state, &shared, frame);
+    }
+    if width == 0 || height == 0 || state.pixels.len() < (width * height * 4) as usize {
+        return Ok(None);
+    }
+    let fresh = cache.get(&slot.id()).is_none_or(|cached| {
+        cached.width != width
+            || cached.height != height
+            || cached.format != DXGI_FORMAT_B8G8R8A8_UNORM
+            || cached.source.is_some()
+    });
+    if fresh {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: state.pixels.as_ptr().cast(),
+            SysMemPitch: width * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, Some(&data), Some(&mut texture))? };
+        let texture = texture.context("bitmap texture missing")?;
+        let mut srv = None;
+        unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut srv))? };
+        cache.insert(
+            slot.id(),
+            CachedBitmapTexture {
+                texture,
+                srv,
+                width,
+                height,
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                source: None,
+                last_drawn: frame,
+            },
+        );
+        state.upload = None;
+        state.resized = false;
+    } else if let Some(rect) = state.upload.take() {
+        let cached = cache.get(&slot.id()).context("bitmap texture missing")?;
+        let offset = (rect.y as usize * width as usize + rect.x as usize) * 4;
+        unsafe {
+            ctx.UpdateSubresource(
+                &cached.texture,
+                0,
+                Some(&D3D11_BOX {
+                    left: rect.x,
+                    top: rect.y,
+                    front: 0,
+                    right: rect.x + rect.width,
+                    bottom: rect.y + rect.height,
+                    back: 1,
+                }),
+                state.pixels[offset..].as_ptr().cast(),
+                width * 4,
+                0,
+            );
+        }
+    }
+    let cached = cache
+        .get_mut(&slot.id())
+        .context("bitmap texture missing")?;
+    cached.last_drawn = frame;
+    Ok(Some(cached.srv.clone()))
+}
+
+/// Hydra patch: a bitmap whose picture is in another device's shared texture: what changed
+/// is copied GPU to GPU into this device's texture, under the texture's keyed mutex. While
+/// the producer holds the mutex, the last picture is drawn and the copy waits for the next
+/// draw.
+fn copy_shared_bitmap(
+    device: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    cache: &mut FxHashMap<u64, CachedBitmapTexture>,
+    id: u64,
+    state: &mut gpui::BitmapState,
+    shared: &gpui::SharedBitmap,
+    frame: u64,
+) -> Result<Option<Option<ID3D11ShaderResourceView>>> {
+    let (width, height) = (state.width, state.height);
+    if width == 0 || height == 0 {
+        return Ok(None);
+    }
+    let format = DXGI_FORMAT(shared.format as i32);
+    let fresh = cache.get(&id).is_none_or(|cached| {
+        cached.width != width || cached.height != height || cached.format != format
+    });
+    if fresh {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut texture = None;
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+        let texture = texture.context("bitmap texture missing")?;
+        let mut srv = None;
+        unsafe { device.CreateShaderResourceView(&texture, None, Some(&mut srv))? };
+        cache.insert(
+            id,
+            CachedBitmapTexture {
+                texture,
+                srv,
+                width,
+                height,
+                format,
+                source: None,
+                last_drawn: frame,
+            },
+        );
+        state.upload = Some(gpui::BitmapRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        });
+        state.resized = false;
+    }
+    let cached = cache.get_mut(&id).context("bitmap texture missing")?;
+    cached.last_drawn = frame;
+    if cached
+        .source
+        .as_ref()
+        .is_none_or(|(source, _, _)| *source != shared.id)
+    {
+        let device1: ID3D11Device1 = device.cast()?;
+        let texture: ID3D11Texture2D = unsafe {
+            device1
+                .OpenSharedResource1(windows::Win32::Foundation::HANDLE(shared.handle as *mut _))?
+        };
+        let mutex: IDXGIKeyedMutex = texture.cast()?;
+        cached.source = Some((shared.id, texture, mutex));
+        // a new texture: all of it
+        state.upload = Some(gpui::BitmapRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        });
+    }
+    let Some(rect) = state.upload else {
+        return Ok(Some(cached.srv.clone()));
+    };
+    let (_, source, mutex) = cached.source.as_ref().context("shared bitmap missing")?;
+    let acquired = unsafe {
+        (Interface::vtable(mutex).AcquireSync)(Interface::as_raw(mutex), 0, SHARED_BITMAP_WAIT_MS)
+    };
+    if acquired != windows::Win32::Foundation::S_OK {
+        log::warn!("shared bitmap busy, copied at the next draw: {acquired:?}");
+        return Ok(Some(cached.srv.clone()));
+    }
+    unsafe {
+        ctx.CopySubresourceRegion(
+            &cached.texture,
+            0,
+            rect.x,
+            rect.y,
+            0,
+            source,
+            0,
+            Some(&D3D11_BOX {
+                left: rect.x,
+                top: rect.y,
+                front: 0,
+                right: rect.x + rect.width,
+                bottom: rect.y + rect.height,
+                back: 1,
+            }),
+        );
+        let _ = (Interface::vtable(mutex).ReleaseSync)(Interface::as_raw(mutex), 0);
+    }
+    state.upload = None;
+    Ok(Some(cached.srv.clone()))
 }
 
 /// Window pixels added to a blur kernel's reach (3 sigma) when scissoring its passes, so the
@@ -2628,6 +2855,23 @@ impl DirectXRenderer {
                         Some(video.mutex.clone()),
                     )
                 }
+                gpui::SurfaceSource::WindowsBitmap(slot) => {
+                    let srv = match upload_bitmap(
+                        &devices.device,
+                        ctx,
+                        &mut resources.bitmap_textures,
+                        slot,
+                        rendered_frame,
+                    ) {
+                        Ok(Some(srv)) => srv,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            log::error!("can't upload a bitmap surface: {error:#}");
+                            continue;
+                        }
+                    };
+                    ([srv.clone(), srv], SurfaceColorFormat::Rgba, None)
+                }
                 _ => {
                     log::error!("DirectX renderer cannot import this surface source");
                     anyhow::bail!("unsupported surface source");
@@ -3110,6 +3354,7 @@ impl DirectXResources {
             shift_scratch: None,
             surface_views: FxHashMap::default(),
             video_textures: FxHashMap::default(),
+            bitmap_textures: FxHashMap::default(),
             rendered_frames: 0,
             viewport,
         })
@@ -3221,6 +3466,8 @@ impl DirectXResources {
         let now = self.rendered_frames;
         self.video_textures
             .retain(|_, video| now - video.last_drawn <= VIDEO_TEXTURE_IDLE_FRAMES);
+        self.bitmap_textures
+            .retain(|_, bitmap| now - bitmap.last_drawn <= VIDEO_TEXTURE_IDLE_FRAMES);
     }
 }
 

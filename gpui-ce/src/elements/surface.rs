@@ -3,7 +3,7 @@ use crate::{
     IntoElement, LayoutId, ObjectFit, Pixels, Size, Style, StyleRefinement, Styled, Window,
 };
 #[cfg(target_os = "windows")]
-use crate::{WindowsScreenCaptureFrame, WindowsVideoFrame, WindowsVideoSlot};
+use crate::{WindowsBitmapSlot, WindowsScreenCaptureFrame, WindowsVideoFrame, WindowsVideoSlot};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2_core_foundation::CFRetained;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -48,6 +48,9 @@ pub enum SurfaceSource {
     /// Hydra patch: the frame a [`WindowsVideoSlot`] holds when the renderer draws.
     #[cfg(target_os = "windows")]
     WindowsVideoSlot(WindowsVideoSlot),
+    /// Hydra patch: a BGRA picture another thread updates in place (an offscreen web page).
+    #[cfg(target_os = "windows")]
+    WindowsBitmap(WindowsBitmapSlot),
     /// A placeholder for platforms that cannot import native surfaces.
     #[doc(hidden)]
     Unsupported(Size<DevicePixels>),
@@ -74,6 +77,8 @@ impl std::fmt::Debug for SurfaceSource {
             SurfaceSource::WindowsVideo(ref frame) => frame.fmt(_f),
             #[cfg(target_os = "windows")]
             SurfaceSource::WindowsVideoSlot(ref slot) => slot.fmt(_f),
+            #[cfg(target_os = "windows")]
+            SurfaceSource::WindowsBitmap(ref slot) => slot.fmt(_f),
             SurfaceSource::Unsupported(size) => _f.debug_tuple("Unsupported").field(&size).finish(),
         }
     }
@@ -103,6 +108,8 @@ impl SurfaceSource {
             SurfaceSource::WindowsVideoSlot(slot) => {
                 slot.current().map(|frame| frame.size()).unwrap_or_default()
             }
+            #[cfg(target_os = "windows")]
+            SurfaceSource::WindowsBitmap(slot) => slot.size(),
             SurfaceSource::Unsupported(size) => *size,
         }
     }
@@ -126,6 +133,13 @@ impl From<WindowsScreenCaptureFrame> for SurfaceSource {
 impl From<WindowsVideoSlot> for SurfaceSource {
     fn from(value: WindowsVideoSlot) -> Self {
         SurfaceSource::WindowsVideoSlot(value)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl From<WindowsBitmapSlot> for SurfaceSource {
+    fn from(value: WindowsBitmapSlot) -> Self {
+        SurfaceSource::WindowsBitmap(value)
     }
 }
 

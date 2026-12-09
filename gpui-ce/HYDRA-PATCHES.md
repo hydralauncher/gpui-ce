@@ -456,6 +456,23 @@ the GPU as NV12; this does the same.
   pointer after a wheel scroll drew at the display's refresh rate (Hydra
   LBX-1612).
 
+### Offscreen web pages as surfaces, Windows (2026-12-09, Hydra Neo's CEF spike)
+
+Hydra Neo's spike draws its profile page with Chromium (CEF's offscreen
+rendering) in a GPUI element. Chromium paints on its own threads, a dirty
+rectangle at a time.
+
+- `src/platform/windows_bitmap.rs`: `WindowsBitmapSlot`, a picture another
+  thread updates in place: BGRA pixels with the rectangles that changed
+  (`update`, `blit` for a popup drawn over them), or a texture another
+  Direct3D 11 device shares through an NT handle and a keyed mutex (key 0 on
+  both sides; `update_shared` with a `SharedBitmap` and the changed
+  rectangle). `set_opaque` says the picture covers its bounds completely
+  (`hides_below`).
+- `src/elements/surface.rs` + `src/platform.rs`: `SurfaceSource::WindowsBitmap`
+  and the slot's types, exported. A view paints the slot once; each new
+  picture only presents (`Window::request_present`), as video frames do.
+
 ## gpui_ce_render 0.3.0 (`../gpui-ce-render`)
 
 The crates.io release (src, build.rs, Cargo.toml), used through
@@ -865,6 +882,15 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
   The app sees it in `GpuSpecs::is_software_emulated` (Hydra Neo also
   reduces motion, ends its CSS transitions at once, stops autoplaying video
   and rounds scroll offsets to whole device pixels there, so scrolls shift).
+
+- `src/directx_renderer.rs` + `src/damage.rs` (2026-12-09, Hydra Neo's CEF
+  spike): a `SurfaceSource::WindowsBitmap` draws from a texture cached per
+  slot, into which only what changed since the last draw is uploaded (a
+  shared texture's changed rectangle is copied GPU to GPU under its keyed
+  mutex; while the producer holds the mutex, the last picture is drawn and
+  the copy waits for the next draw, at most 50 ms). An opaque bitmap surface
+  (`set_opaque`, drawn square at full opacity and unfaded) is an occluder:
+  the partial redraw skips what is under it, as under an opaque quad.
 
 ## gpui_ce_wgpu 0.3.0 (`../gpui-ce-wgpu`)
 
