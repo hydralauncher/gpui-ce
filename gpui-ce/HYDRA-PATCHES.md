@@ -1237,3 +1237,9 @@ Apache-2.0 license file copied from gpui-ce-windows), used through
   zero wrap width breaks at the paragraph's min-content width
   (`calculate_content_widths().min`, which ignores break-word as CSS does)
   instead of after every character (2026-11-23).
+
+- `src/app.rs`: `App::hide_cursor_until_mouse_moves()`, a public call to the
+  platform's hide (X11 invisible cursor, Wayland `wl_pointer.set_cursor` with
+  no surface, Windows `SetCursor(None)`), which GPUI only reached on typing
+  and key actions. Big Picture calls it when a controller or the keyboard
+  takes over; the platform shows the cursor again on the next mouse move.
