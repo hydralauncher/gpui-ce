@@ -1496,8 +1496,6 @@ impl App {
         self.cursor_hide_mode = mode;
     }
 
-    /// Hides the cursor until the mouse moves, as typing does, for input that
-    /// is not a keystroke (a controller).
     pub fn hide_cursor_until_mouse_moves(&self) {
         self.platform.hide_cursor_until_mouse_moves();
     }
