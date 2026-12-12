@@ -211,6 +211,7 @@ impl EditableTextState {
 
     pub fn caret_bounds(&self) -> Option<Bounds<Pixels>> {
         let layout = &self.layout_data;
+        layout.document.as_ref()?;
         let origin = layout.text_origin - layout.scroll_bounds.origin
             + self.point_for_caret(self.visible_caret())?;
         Some(Bounds::from_corners(
