@@ -209,9 +209,6 @@ impl EditableTextState {
         (selection.anchor.index, selection.caret.index)
     }
 
-    /// Hydra: the caret's whole row in window coordinates, from the last prepaint, for
-    /// keeping the caret in view. The painted caret can be narrower and shorter than this.
-    /// `None` when the text has no layout yet, or has changed since the last one.
     pub fn caret_bounds(&self) -> Option<Bounds<Pixels>> {
         let layout = &self.layout_data;
         layout.document.as_ref()?;
@@ -1606,7 +1603,7 @@ mod tests {
 
     #[gpui::test]
     fn caret_bounds_are_none_before_the_first_layout(cx: &mut TestAppContext) {
-        let input = cx.new(|cx| default_state("text", cx));
+        let input = cx.new(|cx| EditableTextState::new(StringStorage::from("text"), cx));
         cx.read(|cx| assert_eq!(input.read(cx).caret_bounds(), None));
     }
 
