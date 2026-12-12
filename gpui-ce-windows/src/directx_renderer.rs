@@ -36,6 +36,7 @@ use windows::{
     },
     core::{HSTRING, Interface, PCSTR},
 };
+#[cfg(feature = "screen-capture")]
 use windows_061::core::Interface as _;
 
 use crate::damage::{
@@ -469,6 +470,7 @@ struct DirectXResources {
 
     // Views for capture textures that are referenced by the current scene. Keeping the
     // underlying texture alive makes its COM pointer a stable cache key.
+    #[cfg(feature = "screen-capture")]
     surface_views: FxHashMap<usize, CachedSurfaceView>,
 
     // Hydra patch: shared video textures opened on this device, by `WindowsVideoFrame::id`.
@@ -481,6 +483,7 @@ struct DirectXResources {
     viewport: D3D11_VIEWPORT,
 }
 
+#[cfg(feature = "screen-capture")]
 struct CachedSurfaceView {
     #[expect(dead_code)]
     texture: ID3D11Texture2D,
@@ -2557,6 +2560,7 @@ impl DirectXRenderer {
         let rendered_frame = resources.rendered_frames;
         for surface in surfaces {
             let (texture_srvs, color_format, mutex) = match &surface.source {
+                #[cfg(feature = "screen-capture")]
                 gpui::SurfaceSource::WindowsCapture(frame) => {
                     let key = frame.texture().as_raw() as usize;
                     if let std::collections::hash_map::Entry::Vacant(entry) =
@@ -3108,6 +3112,7 @@ impl DirectXResources {
             blur: None,
             canvas: None,
             shift_scratch: None,
+            #[cfg(feature = "screen-capture")]
             surface_views: FxHashMap::default(),
             video_textures: FxHashMap::default(),
             rendered_frames: 0,
@@ -3205,17 +3210,22 @@ impl DirectXResources {
     }
 
     fn retain_surface_views(&mut self, surfaces: &[PaintSurface]) {
-        let active_keys = surfaces
-            .iter()
-            .filter_map(|surface| match &surface.source {
-                gpui::SurfaceSource::WindowsCapture(frame) => {
-                    Some(frame.texture().as_raw() as usize)
-                }
-                _ => None,
-            })
-            .collect::<SmallVec<[usize; 4]>>();
-        self.surface_views
-            .retain(|key, _| active_keys.contains(key));
+        #[cfg(feature = "screen-capture")]
+        {
+            let active_keys = surfaces
+                .iter()
+                .filter_map(|surface| match &surface.source {
+                    gpui::SurfaceSource::WindowsCapture(frame) => {
+                        Some(frame.texture().as_raw() as usize)
+                    }
+                    _ => None,
+                })
+                .collect::<SmallVec<[usize; 4]>>();
+            self.surface_views
+                .retain(|key, _| active_keys.contains(key));
+        }
+        #[cfg(not(feature = "screen-capture"))]
+        let _ = surfaces;
         // Hydra patch: shared video textures close once unused for a while.
         self.rendered_frames += 1;
         let now = self.rendered_frames;

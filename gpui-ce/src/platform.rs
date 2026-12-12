@@ -21,9 +21,9 @@ mod visual_test;
 
 #[cfg(all(feature = "screen-capture", target_os = "windows"))]
 pub mod screen_capture;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "screen-capture", target_os = "windows"))]
 mod windows_screen_capture;
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "screen-capture", target_os = "windows"))]
 pub use windows_screen_capture::WindowsScreenCaptureFrame;
 #[cfg(target_os = "windows")]
 mod windows_video_frame;

@@ -7,6 +7,7 @@
 
 pub mod common;
 pub mod interface;
+mod pipelines;
 
 mod corner_smoothing;
 mod emoji;

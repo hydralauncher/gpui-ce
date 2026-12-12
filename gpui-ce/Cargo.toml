@@ -63,7 +63,6 @@ default = [
     "wayland",
     "x11",
     "windows-manifest",
-    "image-default-formats",
 ]
 embedded-assets = ["dep:rust-embed"]
 font-kit = []
@@ -75,7 +74,10 @@ image-default-formats = ["image/default-formats"]
 inspector = ["gpui_macros/inspector"]
 leak-detection = []
 profiler = ["dep:hdrhistogram"]
-screen-capture = ["dep:windows-capture"]
+screen-capture = [
+    "dep:windows-capture",
+    "dep:windows-061",
+]
 stacker = ["dep:stacksafe"]
 test-support = [
     "leak-detection",
@@ -641,6 +643,7 @@ features = [
 version = "0.61.3"
 features = ["Win32_Graphics_Direct3D11"]
 package = "windows"
+optional = true
 
 [target.'cfg(target_os = "windows")'.dependencies.windows-capture]
 version = "1.5.0"
