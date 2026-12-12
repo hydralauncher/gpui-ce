@@ -1267,10 +1267,13 @@ Apache-2.0 license file copied from gpui-ce-windows), used through
   of `gpui-ce` and its dependencies), and trimmed the Windows build-dependency
   `windows` feature list from 55 features down to the 2 actually used by
   `D3DCompile` (`Win32_Graphics_Direct3D`, `Win32_Graphics_Direct3D_Fxc`).
-- `gpui-ce/Cargo.toml`: removed `image-default-formats` from `default` features
-  so downstream apps that select their own `image` formats don't pull in unused
-  `rav1e`, `ravif`, `exr`, `tiff`, etc.
-- `gpui-ce/Cargo.toml` + `gpui-ce-windows/Cargo.toml` + `surface.rs` + `directx_renderer.rs`:
-  made `windows-061` optional and gated `WindowsScreenCaptureFrame` / `WindowsCapture`
-  behind the `screen-capture` feature so `windows 0.61` isn't compiled when
-  `screen-capture` is disabled.
+- `gpui-ce/Cargo.toml` + `gpui-ce-windows/Cargo.toml`: removed
+  `image-default-formats` from `default` features so downstream apps that
+  select their own `image` formats don't pull in unused `rav1e`, `ravif`,
+  `exr`, `tiff`, etc., while enabling `image/png` directly in `gpui-ce-windows`
+  for the Windows clipboard WebP→PNG fallback.
+- `gpui-ce/Cargo.toml` + `gpui-ce-windows/Cargo.toml` + `gpui-ce-wgpu/Cargo.toml`
+  + `surface.rs` + `directx_renderer.rs`: made `windows-061` optional and gated
+  `WindowsScreenCaptureFrame` / `WindowsCapture` behind the `screen-capture`
+  feature (forwarded by `gpui_ce_wgpu/wgpu-surfaces`) so `windows 0.61` isn't
+  compiled when `screen-capture` is disabled.
