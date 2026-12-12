@@ -588,6 +588,10 @@ impl Element for EditableTextElement {
                 Self::process_frame_events(prepaint, bounds, &request_layout.state, window, cx);
             }
 
+            for quad in prepaint.elements.selection.drain(..) {
+                window.paint_quad(quad);
+            }
+
             // Actually draw the elements we constructed during prepaint
             if let Some(document) = prepaint.elements.document.take() {
                 let _ = document.paint(
@@ -601,10 +605,6 @@ impl Element for EditableTextElement {
             }
 
             for quad in prepaint.elements.ime_marked.drain(..) {
-                window.paint_quad(quad);
-            }
-
-            for quad in prepaint.elements.selection.drain(..) {
                 window.paint_quad(quad);
             }
 
