@@ -837,7 +837,7 @@ impl PrelayoutState {
                     .filter(|offset| offset.x > Pixels::ZERO);
                 let refresh_for_initial_scroll = initial_scroll.is_some();
 
-                let layout_data = EditableTextLayoutResult {
+                let mut layout_data = EditableTextLayoutResult {
                     supports_multiline: self.supports_multiline,
                     accepts_input: self.accepts_input,
                     // updated during prepaint
@@ -859,6 +859,8 @@ impl PrelayoutState {
                 // request_measured_layout caches this scope for processing later
                 // between layout and prepaint, so we cannot copy or move these values to the outer scope.
                 self.state.update(cx, move |state, cx| {
+                    layout_data.scroll_bounds = state.layout_data.scroll_bounds;
+                    layout_data.text_origin = state.layout_data.text_origin;
                     state.layout_data = layout_data;
                     if state.layout_data.next_scroll_offset.is_some() {
                         cx.notify();

@@ -209,6 +209,17 @@ impl EditableTextState {
         (selection.anchor.index, selection.caret.index)
     }
 
+    pub fn caret_bounds(&self) -> Option<Bounds<Pixels>> {
+        let layout = &self.layout_data;
+        layout.document.as_ref()?;
+        let origin = layout.text_origin - layout.scroll_bounds.origin
+            + self.point_for_caret(self.visible_caret())?;
+        Some(Bounds::from_corners(
+            origin,
+            origin + point(CARET_PIXELS_EPSILON, layout.line_height),
+        ))
+    }
+
     /// Hydra: replaces the UTF-8 byte `range` with `text` as an edit (it can be
     /// undone and emits [`TextChanged`]); the caret goes after the new text.
     pub fn replace_bytes(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
@@ -1588,6 +1599,12 @@ mod tests {
             metrics.character_indices_for_selection(CaretSelection::from(5)),
             (2, 2)
         );
+    }
+
+    #[gpui::test]
+    fn caret_bounds_are_none_before_the_first_layout(cx: &mut TestAppContext) {
+        let input = cx.new(|cx| EditableTextState::new(StringStorage::from("text"), cx));
+        cx.read(|cx| assert_eq!(input.read(cx).caret_bounds(), None));
     }
 
     #[gpui::test]
