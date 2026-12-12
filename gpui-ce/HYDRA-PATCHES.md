@@ -888,6 +888,17 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
   once for the PNG and the DIB copies, and the crate enables `image`'s
   `jpeg` feature itself (screenshots are JPEGs).
 
+## gpui_ce_linux 0.3.0 (`../gpui-ce-linux`)
+
+The crates.io release (src, Cargo.toml, LICENSE), used through
+`[patch.crates-io]` (2026-12-12). Same license (Apache-2.0).
+
+- `src/linux/wayland/client.rs` (`write_to_clipboard`) +
+  `src/linux/wayland/clipboard.rs` (`send`): an image clipboard item offers
+  its image MIME type and sends its bytes for it. GPUI offered only the text
+  types and sent only text, so a copied image pasted as nothing on Wayland
+  (X11 already offered images).
+
 ## gpui_ce_wgpu 0.3.0 (`../gpui-ce-wgpu`)
 
 The crates.io release copied byte for byte from the cargo registry (src,
