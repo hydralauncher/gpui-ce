@@ -1517,9 +1517,11 @@ impl WaylandConnection {
             };
             let data_source = data_device_manager
                 .create_data_source(&state.globals.qh, DataSourceKind::Clipboard);
-            if let Some(mime_type) = state.clipboard.image_mime() {
+            let image_mime = state.clipboard.image_mime();
+            if let Some(mime_type) = image_mime {
                 data_source.offer(mime_type.to_string());
-            } else {
+            }
+            if image_mime.is_none() || state.clipboard.has_text() {
                 for mime_type in TEXT_MIME_TYPES {
                     data_source.offer(mime_type.to_string());
                 }

@@ -174,6 +174,12 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
+    pub fn has_text(&self) -> bool {
+        self.contents
+            .as_ref()
+            .is_some_and(|contents| contents.text().is_some())
+    }
+
     pub fn image_mime(&self) -> Option<&'static str> {
         self.image().map(|image| image.format.mime_type())
     }
@@ -243,6 +249,12 @@ impl Clipboard {
     }
 
     pub fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
+        unsafe {
+            let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+            if flags != -1 {
+                libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
         let mut written = 0;
         self.loop_handle
             .insert_source(

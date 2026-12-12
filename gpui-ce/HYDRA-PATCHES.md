@@ -897,7 +897,11 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
   `src/linux/wayland/clipboard.rs` (`send`): an image clipboard item offers
   its image MIME type and sends its bytes for it. GPUI offered only the text
   types and sent only text, so a copied image pasted as nothing on Wayland
-  (X11 already offered images).
+  (X11 already offered images). An item with text and an image offers both.
+- `src/linux/wayland/clipboard.rs` (`send_bytes`): the receiver's pipe is
+  made nonblocking before the event loop writes to it. A blocking pipe
+  stalled the UI thread until the receiver read everything, which a large
+  image made easy to hit.
 
 ## gpui_ce_wgpu 0.3.0 (`../gpui-ce-wgpu`)
 
