@@ -594,6 +594,11 @@ edits rich text in one field the way Electron's TipTap editor does):
   (anchor and caret as byte offsets; the public API only gave UTF-16 ranges
   through the IME handler) and `replace_bytes` (a ranged, undoable edit that
   emits `TextChanged`; only `emplace`, a whole-text replace, was public).
+- `src/editable_text/state.rs`: `EditableTextState::caret_bounds`, the
+  painted caret's row in window coordinates, from the last layout. A view
+  that scrolls the field itself needs it: `bounds_for_range` puts a caret at
+  the end of a soft-wrapped row on the next row, and measures rows with the
+  window's rounded line height instead of the field's (2026-12-12).
 - `src/editable_text/element.rs` (`paint`): the selection quads paint
   before the text, as a browser paints `::selection` behind the glyphs.
   GPUI painted them over it, so an opaque selection color (the title bar
