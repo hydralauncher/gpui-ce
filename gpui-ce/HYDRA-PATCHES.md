@@ -890,8 +890,11 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
 
 ## gpui_ce_linux 0.3.0 (`../gpui-ce-linux`)
 
-The crates.io release (src, Cargo.toml, LICENSE), used through
-`[patch.crates-io]` (2026-12-12). Same license (Apache-2.0).
+The crates.io release copied byte for byte from the cargo registry (src,
+Cargo.toml, LICENSE-APACHE), used through `[patch.crates-io]` (2026-12-12).
+Same license (Apache-2.0). Published from upstream commit
+`58ff79777198b35e78467795eb50eb258d640eb9` (`crates/gpui_linux`). Only the
+two Wayland files below differ from it.
 
 - `src/linux/wayland/client.rs` (`write_to_clipboard`) +
   `src/linux/wayland/clipboard.rs` (`send`): an image clipboard item offers
