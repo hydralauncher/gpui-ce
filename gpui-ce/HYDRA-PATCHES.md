@@ -881,6 +881,13 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
   reduces motion, ends its CSS transitions at once, stops autoplaying video
   and rounds scroll offsets to whole device pixels there, so scrolls shift).
 
+- `src/clipboard.rs` (`write_image`, 2026-12-12): an image is also
+  written as `CF_DIB` (32-bit BGRA, bottom-up). GPUI wrote only the
+  registered "PNG"/"JFIF" formats, which Paint, Office and most chat apps
+  don't read, so a copied image pasted as nothing. The image is decoded
+  once for the PNG and the DIB copies, and the crate enables `image`'s
+  `jpeg` feature itself (screenshots are JPEGs).
+
 ## gpui_ce_wgpu 0.3.0 (`../gpui-ce-wgpu`)
 
 The crates.io release copied byte for byte from the cargo registry (src,

@@ -209,21 +209,57 @@ fn write_image(item: &Image) -> Result<()> {
         set_clipboard_bytes(item.bytes(), format)?;
     }
 
-    // Also provide a PNG copy for broad compatibility.
     // SVG can't be rasterized by the image crate, so skip it.
-    if item.format != ImageFormat::Svg && native_format != Some(*CLIPBOARD_PNG_FORMAT) {
-        if let Some(png_bytes) = convert_to_png(item.bytes(), item.format) {
+    if item.format == ImageFormat::Svg {
+        return Ok(());
+    }
+    let Some(image) = decode_image(item.bytes(), item.format) else {
+        return Ok(());
+    };
+
+    // Also provide a PNG copy for broad compatibility.
+    if native_format != Some(*CLIPBOARD_PNG_FORMAT) {
+        if let Some(png_bytes) = encode_png(&image) {
             set_clipboard_bytes(&png_bytes, *CLIPBOARD_PNG_FORMAT)?;
         }
+    }
+
+    // Most Windows apps only paste the standard bitmap format.
+    if let Some(dib) = encode_dib(&image) {
+        set_clipboard_bytes(&dib, CF_DIB.0 as u32)?;
     }
     Ok(())
 }
 
-fn convert_to_png(bytes: &[u8], format: ImageFormat) -> Option<Vec<u8>> {
+fn decode_image(bytes: &[u8], format: ImageFormat) -> Option<image::DynamicImage> {
     let img_format = gpui_to_image_format(format)?;
-    let image = image::load_from_memory_with_format(bytes, img_format)
-        .map_err(|e| log::warn!("Failed to decode image for PNG conversion: {e}"))
-        .ok()?;
+    image::load_from_memory_with_format(bytes, img_format)
+        .map_err(|e| log::warn!("Failed to decode image for the clipboard: {e}"))
+        .ok()
+}
+
+fn encode_dib(image: &image::DynamicImage) -> Option<Vec<u8>> {
+    let image = image.to_rgba8();
+    let (width, height) = image.dimensions();
+    let size = width.checked_mul(height)?.checked_mul(4)?;
+    let mut dib = Vec::with_capacity(40 + size as usize);
+    dib.extend(40u32.to_le_bytes());
+    dib.extend((width as i32).to_le_bytes());
+    dib.extend((height as i32).to_le_bytes());
+    dib.extend(1u16.to_le_bytes());
+    dib.extend(32u16.to_le_bytes());
+    dib.extend(0u32.to_le_bytes());
+    dib.extend(size.to_le_bytes());
+    dib.extend([0u8; 16]);
+    for row in image.rows().rev() {
+        for pixel in row {
+            dib.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+    }
+    Some(dib)
+}
+
+fn encode_png(image: &image::DynamicImage) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     image
         .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
@@ -390,5 +426,28 @@ impl LockedGlobal {
 impl Drop for LockedGlobal {
     fn drop(&mut self) {
         unsafe { GlobalUnlock(self.global).ok() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_dib;
+
+    #[test]
+    fn dib_is_bottom_up_bgra() {
+        let mut image = image::RgbaImage::new(2, 3);
+        image.put_pixel(0, 0, image::Rgba([10, 20, 30, 255]));
+        image.put_pixel(1, 2, image::Rgba([40, 50, 60, 128]));
+        let dib = encode_dib(&image::DynamicImage::ImageRgba8(image)).unwrap();
+
+        assert_eq!(dib.len(), 40 + 2 * 3 * 4);
+        assert_eq!(dib[0..4], 40u32.to_le_bytes());
+        assert_eq!(dib[4..8], 2i32.to_le_bytes());
+        assert_eq!(dib[8..12], 3i32.to_le_bytes());
+        assert_eq!(dib[12..14], 1u16.to_le_bytes());
+        assert_eq!(dib[14..16], 32u16.to_le_bytes());
+        assert_eq!(dib[20..24], 24u32.to_le_bytes());
+        assert_eq!(dib[44..48], [60, 50, 40, 128]);
+        assert_eq!(dib[56..60], [30, 20, 10, 255]);
     }
 }
