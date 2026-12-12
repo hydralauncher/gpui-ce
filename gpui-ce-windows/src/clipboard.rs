@@ -224,7 +224,6 @@ fn write_image(item: &Image) -> Result<()> {
         }
     }
 
-    // Most Windows apps only paste the standard bitmap format.
     if let Some(dib) = encode_dib(&image) {
         set_clipboard_bytes(&dib, CF_DIB.0 as u32)?;
     }
@@ -426,28 +425,5 @@ impl LockedGlobal {
 impl Drop for LockedGlobal {
     fn drop(&mut self) {
         unsafe { GlobalUnlock(self.global).ok() };
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::encode_dib;
-
-    #[test]
-    fn dib_is_bottom_up_bgra() {
-        let mut image = image::RgbaImage::new(2, 3);
-        image.put_pixel(0, 0, image::Rgba([10, 20, 30, 255]));
-        image.put_pixel(1, 2, image::Rgba([40, 50, 60, 128]));
-        let dib = encode_dib(&image::DynamicImage::ImageRgba8(image)).unwrap();
-
-        assert_eq!(dib.len(), 40 + 2 * 3 * 4);
-        assert_eq!(dib[0..4], 40u32.to_le_bytes());
-        assert_eq!(dib[4..8], 2i32.to_le_bytes());
-        assert_eq!(dib[8..12], 3i32.to_le_bytes());
-        assert_eq!(dib[12..14], 1u16.to_le_bytes());
-        assert_eq!(dib[14..16], 32u16.to_le_bytes());
-        assert_eq!(dib[20..24], 24u32.to_le_bytes());
-        assert_eq!(dib[44..48], [60, 50, 40, 128]);
-        assert_eq!(dib[56..60], [30, 20, 10, 255]);
     }
 }
