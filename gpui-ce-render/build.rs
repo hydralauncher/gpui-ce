@@ -5,11 +5,33 @@
 //! against the Naga versions its consumers require. Dialect gaps close via mechanical
 //! transforms here, never per-backend hand edits.
 
-#[path = "src/path_types.rs"]
-#[allow(dead_code)]
-mod path_types;
-#[path = "src/shaders/mod.rs"]
-mod shaders;
+// Only pull in the pure WGSL shader modules and pipeline descriptors here so
+// `build.rs` does not depend on the full `gpui-ce` crate (avoiding a duplicate
+// host build of `gpui-ce` and all of its dependencies).
+#[allow(dead_code, unused_assignments, unused_imports)]
+#[path = "src/shaders"]
+mod shaders {
+    pub mod common;
+    #[path = "pipelines.rs"]
+    pub mod interface;
+
+    mod corner_smoothing;
+    mod emoji;
+    mod filters;
+    mod linkage;
+    mod paths;
+    mod quads;
+    mod shadows;
+    mod sprites;
+
+    pub use emoji::emoji_rasterization;
+    pub use filters::{blur, surface};
+    pub use linkage::base;
+    pub use paths::{path, path_rasterization};
+    pub use quads::quad;
+    pub use shadows::shadow;
+    pub use sprites::{monochrome_sprite, polychrome_sprite, subpixel_sprite, underline};
+}
 
 use std::{collections::BTreeSet, env, fmt::Write as _, fs, path::PathBuf};
 

@@ -1258,3 +1258,22 @@ Apache-2.0 license file copied from gpui-ce-windows), used through
   no surface, Windows `SetCursor(None)`), which GPUI only reached on typing
   and key actions. Big Picture calls it when a controller or the keyboard
   takes over; the platform shows the cursor again on the next mouse move.
+
+### Build performance cleanups (Tier 4)
+
+- `gpui-ce-render/Cargo.toml` + `gpui-ce-render/build.rs` + `gpui-ce-render/src/shaders/pipelines.rs`:
+  split the pure WGSL pipeline constants out of `interface.rs` so `build.rs` no
+  longer depends on the full `gpui-ce` crate (eliminating a duplicate host build
+  of `gpui-ce` and its dependencies), and trimmed the Windows build-dependency
+  `windows` feature list from 55 features down to the 2 actually used by
+  `D3DCompile` (`Win32_Graphics_Direct3D`, `Win32_Graphics_Direct3D_Fxc`).
+- `gpui-ce/Cargo.toml` + `gpui-ce-windows/Cargo.toml`: removed
+  `image-default-formats` from `default` features so downstream apps that
+  select their own `image` formats don't pull in unused `rav1e`, `ravif`,
+  `exr`, `tiff`, etc., while enabling `image/png` directly in `gpui-ce-windows`
+  for the Windows clipboard WebP→PNG fallback.
+- `gpui-ce/Cargo.toml` + `gpui-ce-windows/Cargo.toml` + `gpui-ce-wgpu/Cargo.toml`
+  + `surface.rs` + `directx_renderer.rs`: made `windows-061` optional and gated
+  `WindowsScreenCaptureFrame` / `WindowsCapture` behind the `screen-capture`
+  feature (forwarded by `gpui_ce_wgpu/wgpu-surfaces`) so `windows 0.61` isn't
+  compiled when `screen-capture` is disabled.

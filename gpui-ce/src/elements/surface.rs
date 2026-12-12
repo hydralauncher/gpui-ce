@@ -2,8 +2,10 @@ use crate::{
     App, Bounds, DevicePixels, Element, ElementId, GlobalElementId, InspectorElementId,
     IntoElement, LayoutId, ObjectFit, Pixels, Size, Style, StyleRefinement, Styled, Window,
 };
+#[cfg(all(target_os = "windows", feature = "screen-capture"))]
+use crate::WindowsScreenCaptureFrame;
 #[cfg(target_os = "windows")]
-use crate::{WindowsScreenCaptureFrame, WindowsVideoFrame, WindowsVideoSlot};
+use crate::{WindowsVideoFrame, WindowsVideoSlot};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2_core_foundation::CFRetained;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -40,7 +42,7 @@ pub enum SurfaceSource {
         size: Size<DevicePixels>,
     },
     /// A native Windows Graphics Capture texture.
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "screen-capture"))]
     WindowsCapture(WindowsScreenCaptureFrame),
     /// Hydra patch: a decoded NV12 video frame in a shared Direct3D 11 texture.
     #[cfg(target_os = "windows")]
@@ -68,7 +70,7 @@ impl std::fmt::Debug for SurfaceSource {
                 .debug_struct("Texture")
                 .field("size", &size)
                 .finish_non_exhaustive(),
-            #[cfg(target_os = "windows")]
+            #[cfg(all(target_os = "windows", feature = "screen-capture"))]
             SurfaceSource::WindowsCapture(ref frame) => frame.fmt(_f),
             #[cfg(target_os = "windows")]
             SurfaceSource::WindowsVideo(ref frame) => frame.fmt(_f),
@@ -95,7 +97,7 @@ impl SurfaceSource {
                 all(target_family = "wasm", feature = "custom-gpu")
             ))]
             SurfaceSource::Texture { size, .. } => *size,
-            #[cfg(target_os = "windows")]
+            #[cfg(all(target_os = "windows", feature = "screen-capture"))]
             SurfaceSource::WindowsCapture(frame) => frame.size(),
             #[cfg(target_os = "windows")]
             SurfaceSource::WindowsVideo(frame) => frame.size(),
@@ -115,7 +117,7 @@ impl From<CFRetained<CVPixelBuffer>> for SurfaceSource {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", feature = "screen-capture"))]
 impl From<WindowsScreenCaptureFrame> for SurfaceSource {
     fn from(value: WindowsScreenCaptureFrame) -> Self {
         SurfaceSource::WindowsCapture(value)

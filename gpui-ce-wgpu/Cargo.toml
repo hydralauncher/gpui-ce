@@ -36,7 +36,10 @@ test-support = [
     "gpui/test-support",
     "dep:image",
 ]
-wgpu-surfaces = ["gpui/wgpu-surfaces"]
+wgpu-surfaces = [
+    "gpui/wgpu-surfaces",
+    "gpui/screen-capture",
+]
 
 [lib]
 name = "gpui_ce_wgpu"

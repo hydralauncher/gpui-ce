@@ -26,7 +26,10 @@ license = "Apache-2.0"
 
 [features]
 default = ["gpui/default"]
-screen-capture = ["gpui/screen-capture"]
+screen-capture = [
+    "gpui/screen-capture",
+    "dep:windows-061",
+]
 test-support = ["gpui/test-support"]
 
 [lib]
@@ -85,6 +88,7 @@ package = "gpui_ce_util"
 version = "0.25.1"
 features = [
     "gif",
+    "png",
     "webp",
 ]
 default-features = false
@@ -226,6 +230,7 @@ features = [
 version = "0.61.3"
 features = ["Win32_Graphics_Direct3D11"]
 package = "windows"
+optional = true
 
 [target.'cfg(target_os = "windows")'.dependencies.windows-core]
 version = "0.62.2"
