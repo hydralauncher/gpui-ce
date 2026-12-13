@@ -8,7 +8,7 @@ through `[patch.crates-io]`:
 [patch.crates-io]
 gpui-ce = { git = "https://github.com/hydralauncher/gpui-ce", rev = "<commit>" }
 gpui_ce_elements = { git = "https://github.com/hydralauncher/gpui-ce", rev = "<commit>" }
-# ... and gpui_ce_parley, gpui_ce_render, gpui_ce_windows, gpui_ce_linux, gpui_ce_wgpu
+# ... and gpui_ce_parley, gpui_ce_render, gpui_ce_windows, gpui_ce_wgpu
 ```
 
 One folder per crate. What changed from the crates.io releases, and why, is
