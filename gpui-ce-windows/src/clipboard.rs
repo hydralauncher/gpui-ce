@@ -209,56 +209,21 @@ fn write_image(item: &Image) -> Result<()> {
         set_clipboard_bytes(item.bytes(), format)?;
     }
 
-    // SVG can't be rasterized by the image crate, so skip it.
-    if item.format == ImageFormat::Svg {
-        return Ok(());
-    }
-    let Some(image) = decode_image(item.bytes(), item.format) else {
-        return Ok(());
-    };
-
     // Also provide a PNG copy for broad compatibility.
-    if native_format != Some(*CLIPBOARD_PNG_FORMAT) {
-        if let Some(png_bytes) = encode_png(&image) {
+    // SVG can't be rasterized by the image crate, so skip it.
+    if item.format != ImageFormat::Svg && native_format != Some(*CLIPBOARD_PNG_FORMAT) {
+        if let Some(png_bytes) = convert_to_png(item.bytes(), item.format) {
             set_clipboard_bytes(&png_bytes, *CLIPBOARD_PNG_FORMAT)?;
         }
-    }
-
-    if let Some(dib) = encode_dib(&image) {
-        set_clipboard_bytes(&dib, CF_DIB.0 as u32)?;
     }
     Ok(())
 }
 
-fn decode_image(bytes: &[u8], format: ImageFormat) -> Option<image::DynamicImage> {
+fn convert_to_png(bytes: &[u8], format: ImageFormat) -> Option<Vec<u8>> {
     let img_format = gpui_to_image_format(format)?;
-    image::load_from_memory_with_format(bytes, img_format)
-        .map_err(|e| log::warn!("Failed to decode image for the clipboard: {e}"))
-        .ok()
-}
-
-fn encode_dib(image: &image::DynamicImage) -> Option<Vec<u8>> {
-    let image = image.to_rgba8();
-    let (width, height) = image.dimensions();
-    let size = width.checked_mul(height)?.checked_mul(4)?;
-    let mut dib = Vec::with_capacity(40 + size as usize);
-    dib.extend(40u32.to_le_bytes());
-    dib.extend((width as i32).to_le_bytes());
-    dib.extend((height as i32).to_le_bytes());
-    dib.extend(1u16.to_le_bytes());
-    dib.extend(32u16.to_le_bytes());
-    dib.extend(0u32.to_le_bytes());
-    dib.extend(size.to_le_bytes());
-    dib.extend([0u8; 16]);
-    for row in image.rows().rev() {
-        for pixel in row {
-            dib.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
-        }
-    }
-    Some(dib)
-}
-
-fn encode_png(image: &image::DynamicImage) -> Option<Vec<u8>> {
+    let image = image::load_from_memory_with_format(bytes, img_format)
+        .map_err(|e| log::warn!("Failed to decode image for PNG conversion: {e}"))
+        .ok()?;
     let mut buf = Vec::new();
     image
         .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
