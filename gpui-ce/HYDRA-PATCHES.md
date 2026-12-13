@@ -881,6 +881,31 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
   reduces motion, ends its CSS transitions at once, stops autoplaying video
   and rounds scroll offsets to whole device pixels there, so scrolls shift).
 
+- `src/clipboard.rs` (`write_image`, 2026-12-12): an image is also
+  written as `CF_DIB` (32-bit BGRA, bottom-up). GPUI wrote only the
+  registered "PNG"/"JFIF" formats, which Paint, Office and most chat apps
+  don't read, so a copied image pasted as nothing. The image is decoded
+  once for the PNG and the DIB copies, and the crate enables `image`'s
+  `jpeg` feature itself (screenshots are JPEGs).
+
+## gpui_ce_linux 0.3.0 (`../gpui-ce-linux`)
+
+The crates.io release copied byte for byte from the cargo registry (src,
+Cargo.toml, LICENSE-APACHE), used through `[patch.crates-io]` (2026-12-12).
+Same license (Apache-2.0). Published from upstream commit
+`58ff79777198b35e78467795eb50eb258d640eb9` (`crates/gpui_linux`). Only the
+two Wayland files below differ from it.
+
+- `src/linux/wayland/client.rs` (`write_to_clipboard`) +
+  `src/linux/wayland/clipboard.rs` (`send`): an image clipboard item offers
+  its image MIME type and sends its bytes for it. GPUI offered only the text
+  types and sent only text, so a copied image pasted as nothing on Wayland
+  (X11 already offered images). An item with text and an image offers both.
+- `src/linux/wayland/clipboard.rs` (`send_bytes`): the receiver's pipe is
+  made nonblocking before the event loop writes to it. A blocking pipe
+  stalled the UI thread until the receiver read everything, which a large
+  image made easy to hit.
+
 ## gpui_ce_wgpu 0.3.0 (`../gpui-ce-wgpu`)
 
 The crates.io release copied byte for byte from the cargo registry (src,
