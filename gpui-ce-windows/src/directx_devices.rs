@@ -21,6 +21,12 @@ use windows::Win32::{
 };
 use windows::core::Interface;
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use parking_lot::Mutex;
+
+use crate::legacy_amd::is_legacy_amd;
+
 pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
     (0..5)
         .map(|i| {
@@ -51,14 +57,16 @@ impl DirectXDevices {
         let (adapter, device, device_context, feature_level, dxgi_factory) =
             get_adapter(&dxgi_factory, debug_layer_available).context("Getting DXGI adapter")?;
         if is_software_adapter(&adapter) {
-            log::warn!(
-                "Rendering on WARP (software): no Direct3D 11 GPU{}",
-                if force_warp() {
-                    " (GPUI_FORCE_WARP)"
-                } else {
-                    ""
-                }
-            );
+            let reason = if force_warp() {
+                "GPUI_FORCE_WARP".to_string()
+            } else if rendering_mode() == RenderingMode::Software {
+                "software rendering was chosen".to_string()
+            } else if let Some(gpu) = skipped_legacy_gpu() {
+                format!("{gpu} is on AMD's legacy driver")
+            } else {
+                "no Direct3D 11 GPU".to_string()
+            };
+            log::warn!("Rendering on WARP (software): {reason}");
         }
         match feature_level {
             D3D_FEATURE_LEVEL_11_1 => {
@@ -158,6 +166,55 @@ fn force_warp() -> bool {
     std::env::var_os("GPUI_FORCE_WARP").is_some_and(|value| !value.is_empty() && value != "0")
 }
 
+/// Hydra patch: which adapter windows draw with. Set it before the platform starts (the devices
+/// are created then, and again after a device loss).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RenderingMode {
+    /// The first adapter that takes Direct3D 11, unless it is an AMD GPU on AMD's legacy driver
+    /// (`legacy_amd`), which draws GPUI wrong: then WARP, Direct3D 11 on the CPU.
+    #[default]
+    Auto,
+    /// The first adapter that takes Direct3D 11, a legacy AMD GPU too.
+    Hardware,
+    /// WARP, as with `GPUI_FORCE_WARP=1` (which wins over any mode).
+    Software,
+}
+
+static RENDERING_MODE: AtomicU8 = AtomicU8::new(0);
+/// The legacy AMD GPU `RenderingMode::Auto` passed over, by name.
+static SKIPPED_LEGACY_GPU: Mutex<Option<String>> = Mutex::new(None);
+
+/// Hydra patch: chooses how the devices created from now on pick their adapter.
+pub fn set_rendering_mode(mode: RenderingMode) {
+    let value = match mode {
+        RenderingMode::Auto => 0,
+        RenderingMode::Hardware => 1,
+        RenderingMode::Software => 2,
+    };
+    RENDERING_MODE.store(value, Ordering::Relaxed);
+}
+
+fn rendering_mode() -> RenderingMode {
+    match RENDERING_MODE.load(Ordering::Relaxed) {
+        1 => RenderingMode::Hardware,
+        2 => RenderingMode::Software,
+        _ => RenderingMode::Auto,
+    }
+}
+
+/// Hydra patch (testing): `GPUI_SIMULATE_LEGACY_AMD=1` treats every GPU as one on AMD's legacy
+/// driver, to walk `RenderingMode::Auto`'s fallback without one.
+fn simulate_legacy_amd() -> bool {
+    std::env::var_os("GPUI_SIMULATE_LEGACY_AMD")
+        .is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+/// Hydra patch: the name of the GPU the devices passed over for WARP because it is on AMD's
+/// legacy driver (`RenderingMode::Auto`), if they did.
+pub fn skipped_legacy_gpu() -> Option<String> {
+    SKIPPED_LEGACY_GPU.lock().clone()
+}
+
 #[inline]
 fn get_adapter(
     dxgi_factory: &IDXGIFactory6,
@@ -169,20 +226,36 @@ fn get_adapter(
     D3D_FEATURE_LEVEL,
     IDXGIFactory6,
 )> {
-    let force_warp = force_warp();
+    let mode = rendering_mode();
+    let mut software_only = force_warp() || mode == RenderingMode::Software;
+    *SKIPPED_LEGACY_GPU.lock() = None;
     for adapter_index in 0.. {
         let adapter: IDXGIAdapter1 = match unsafe { dxgi_factory.EnumAdapters(adapter_index) } {
             Ok(adapter) => adapter.cast()?,
             Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
             Err(error) => return Err(error.into()),
         };
-        if force_warp && !is_software_adapter(&adapter) {
+        if software_only && !is_software_adapter(&adapter) {
             continue;
         }
         if let Ok(desc) = unsafe { adapter.GetDesc1() } {
             let gpu_name = String::from_utf16_lossy(&desc.Description)
                 .trim_matches(char::from(0))
                 .to_string();
+            // Hydra patch: a legacy AMD GPU is passed over for WARP (the adapters after it are
+            // too: WARP is what fixed it, hydralauncher/hydra#3273).
+            if mode == RenderingMode::Auto
+                && (is_legacy_amd(desc.VendorId, desc.DeviceId)
+                    || (simulate_legacy_amd() && !is_software_desc(&desc)))
+            {
+                log::warn!(
+                    "Not using GPU: {gpu_name} ({:#06x}) is on AMD's legacy driver",
+                    desc.DeviceId
+                );
+                *SKIPPED_LEGACY_GPU.lock() = Some(gpu_name);
+                software_only = true;
+                continue;
+            }
             log::info!("Using GPU: {}", gpu_name);
         }
         // Check to see whether the adapter supports Direct3D 11 and create

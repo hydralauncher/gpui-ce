@@ -13,6 +13,7 @@ mod dispatcher;
 mod display;
 mod events;
 mod keyboard;
+mod legacy_amd;
 mod offscreen;
 mod platform;
 mod system_notifications;
@@ -40,6 +41,7 @@ pub(crate) use vsync::*;
 pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
+pub use directx_devices::{RenderingMode, set_rendering_mode, skipped_legacy_gpu};
 pub use offscreen::{DirectXOffscreenRenderer, ReadbackView};
 pub use platform::WindowsPlatform;
 
