@@ -880,6 +880,22 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
   The app sees it in `GpuSpecs::is_software_emulated` (Hydra Neo also
   reduces motion, ends its CSS transitions at once, stops autoplaying video
   and rounds scroll offsets to whole device pixels there, so scrolls shift).
+- `src/directx_devices.rs`, `src/legacy_amd.rs` (2026-12-14): an AMD GPU that
+  only AMD's legacy Windows driver supports (TeraScale 2 and 3, GCN 1, 2 and
+  3: HD 5000 to R9 Fury, and the APUs up to Stoney Ridge; AMD's last driver
+  for GCN 1-3 is Adrenalin 22.6.1, from 2022) is passed over for WARP. Hydra
+  Neo users on a Radeon R5 430, R7 200 series and Kaveri APUs saw text drawn
+  with garbage around it and holes through which the desktop showed; on WARP
+  (`GPUI_FORCE_WARP=1`) the same frames were right (hydralauncher/hydra#3273). The device ids are every id of
+  these chip families in the Linux kernel's radeon and amdgpu tables.
+  `set_rendering_mode` chooses the mode, before the platform starts:
+  `Auto` (the default) does the above, `Hardware` takes the first
+  Direct3D 11 adapter whatever it is (as before), `Software` takes WARP
+  (`GPUI_FORCE_WARP=1` wins over any mode). `skipped_legacy_gpu()` names the
+  GPU `Auto` passed over, for the app to say why it draws on the CPU.
+  `GPUI_SIMULATE_LEGACY_AMD=1` (testing) treats every GPU as a legacy one.
+  `DirectXOffscreenRenderer::new(Some(luid))` still draws on the adapter it
+  is given.
 
 ## gpui_ce_wgpu 0.3.0 (`../gpui-ce-wgpu`)
 
