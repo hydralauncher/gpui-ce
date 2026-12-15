@@ -2440,8 +2440,13 @@ impl DamageTracker {
                         .dilate(EDGE_SLACK)
                         .intersect(Area::from_bounds(surface.content_mask.bounds));
                     // the frame counter: a surface's pixels change without the scene changing
+                    // (Hydra patch: a hole's don't)
+                    let frame = match surface.source {
+                        gpui::SurfaceSource::WindowsHole => 0,
+                        _ => self.frame,
+                    };
                     let hash = Hash::new(8)
-                        .u64(self.frame)
+                        .u64(frame)
                         .bounds(&surface.bounds)
                         .f32(surface.opacity);
                     self.add(hash, area, Item::fixed(hash.0, area));

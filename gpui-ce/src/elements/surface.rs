@@ -50,6 +50,10 @@ pub enum SurfaceSource {
     /// Hydra patch: the frame a [`WindowsVideoSlot`] holds when the renderer draws.
     #[cfg(target_os = "windows")]
     WindowsVideoSlot(WindowsVideoSlot),
+    /// Hydra patch: clears its bounds to transparent, so the window's native layer
+    /// (`gpui_windows::native_layer`) shows through them.
+    #[cfg(target_os = "windows")]
+    WindowsHole,
     /// A placeholder for platforms that cannot import native surfaces.
     #[doc(hidden)]
     Unsupported(Size<DevicePixels>),
@@ -76,6 +80,8 @@ impl std::fmt::Debug for SurfaceSource {
             SurfaceSource::WindowsVideo(ref frame) => frame.fmt(_f),
             #[cfg(target_os = "windows")]
             SurfaceSource::WindowsVideoSlot(ref slot) => slot.fmt(_f),
+            #[cfg(target_os = "windows")]
+            SurfaceSource::WindowsHole => _f.write_str("WindowsHole"),
             SurfaceSource::Unsupported(size) => _f.debug_tuple("Unsupported").field(&size).finish(),
         }
     }
@@ -105,6 +111,8 @@ impl SurfaceSource {
             SurfaceSource::WindowsVideoSlot(slot) => {
                 slot.current().map(|frame| frame.size()).unwrap_or_default()
             }
+            #[cfg(target_os = "windows")]
+            SurfaceSource::WindowsHole => Size::default(),
             SurfaceSource::Unsupported(size) => *size,
         }
     }

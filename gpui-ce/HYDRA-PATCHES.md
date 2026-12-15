@@ -1234,6 +1234,21 @@ count, no allocation), and a focused one into its key-up listener too.
 Elements painted before the observer was installed have no id to report, so
 installing one when there was none redraws the windows once.
 
+## Native layer under the swap chain (Windows)
+
+The DirectComposition target's root is now a container visual with two children: the
+swap chain's visual on top and an empty "native" visual below it.
+`gpui_windows::native_layer(hwnd)` returns that visual with its `IDCompositionDevice`
+and a `generation` that changes whenever the renderer recreates its device (the app then
+adds its content again). A `SurfaceSource::WindowsHole` painted with
+`Window::paint_surface` clears its bounds (within its content mask and the redrawn
+rectangle) to transparent, so what the app put in the native layer shows there, and
+everything GPUI paints later in the frame (menus, tooltips, modals) is drawn over it.
+Damage tracking doesn't redraw a hole every frame as it does other surfaces. A hole
+inside an isolated group (opacity, blur) is not cleared.
+
+Hydra uses it to host a WebView2 composition controller inside the window.
+
 ## gpui_ce_parley 0.3.0 (`../gpui-ce-parley`)
 
 The crates.io release (src, Cargo.toml without its bench target, the
