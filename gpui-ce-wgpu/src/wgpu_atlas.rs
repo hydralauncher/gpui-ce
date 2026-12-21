@@ -198,7 +198,10 @@ impl PlatformAtlas for WgpuAtlas {
         if tile.bounds.size != size || key.texture_kind().validate_upload(size, bytes).is_err() {
             return None;
         }
-        // uploads run in order before the next frame: this one lands over the tile's pixels
+        // only a drawn frame empties the queue, and an animation can go on without one (the
+        // compositor stops asking for frames): this upload replaces the tile's earlier ones
+        lock.pending_uploads
+            .retain(|upload| upload.id != tile.texture_id || upload.bounds != tile.bounds);
         lock.upload_texture(tile.texture_id, tile.bounds, bytes);
         Some(tile)
     }
@@ -613,6 +616,46 @@ mod tests {
                 .expect("second texture is live")
                 .identity,
             identity
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rewriting_a_tile_without_drawing_keeps_one_upload_for_it() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let size = Size {
+            width: DevicePixels(1),
+            height: DevicePixels(1),
+        };
+        let key = |image_id| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(image_id),
+                frame_index: 0,
+            })
+        };
+        for image_id in [1, 2] {
+            atlas.get_or_insert_with(key(image_id), &mut || {
+                Ok(Some((size, Cow::Owned(vec![0, 0, 0, 255]))))
+            })?;
+        }
+
+        for frame in 1..=3 {
+            atlas
+                .rewrite(&key(1), size, &[frame, 0, 0, 255])
+                .expect("tile should be rewritten");
+        }
+
+        let state = atlas.0.lock();
+        let pending: Vec<_> = state
+            .pending_uploads
+            .iter()
+            .map(|upload| upload.data[0])
+            .collect();
+        assert_eq!(
+            pending,
+            [0, 3],
+            "the other tile's upload, then the last frame"
         );
         Ok(())
     }

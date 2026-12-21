@@ -256,6 +256,8 @@ and each frame was a new atlas tile.
   redraw, say) redrew the picture a second time.
 - `../gpui-ce-wgpu/src/wgpu_atlas.rs`: `rewrite` queues the upload, which
   lands before the next frame draws (that renderer draws the whole window).
+  It replaces the uploads still queued for the tile: they piled up, a picture
+  each, while an animation played and the compositor asked for no frames.
 
 ### Opacity groups, opt-in (2026-11-12)
 
