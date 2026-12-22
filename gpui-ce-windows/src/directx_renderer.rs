@@ -661,6 +661,33 @@ struct DirectComposition {
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
     comp_visual: IDCompositionVisual,
+    _root: IDCompositionVisual,
+    hwnd: HWND,
+    generation: u64,
+}
+
+/// Hydra patch: a window's DirectComposition device and the visual under its swap chain,
+/// where native content (a web view's visual) goes. Pixels a `SurfaceSource::WindowsHole`
+/// clears show it. `generation` changes when the renderer recreates its device, and the
+/// content must then be added again to the new visual.
+#[derive(Clone)]
+pub struct NativeLayer {
+    pub device: IDCompositionDevice,
+    pub visual: IDCompositionVisual,
+    pub generation: u64,
+}
+
+thread_local! {
+    static NATIVE_LAYERS: std::cell::RefCell<FxHashMap<isize, NativeLayer>> =
+        std::cell::RefCell::new(FxHashMap::default());
+}
+
+static NATIVE_LAYER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Hydra patch: the native layer of the window `hwnd`, while it renders with
+/// DirectComposition.
+pub fn native_layer(hwnd: HWND) -> Option<NativeLayer> {
+    NATIVE_LAYERS.with(|layers| layers.borrow().get(&(hwnd.0 as isize)).cloned())
 }
 
 impl DirectXRendererDevices {
@@ -2559,6 +2586,17 @@ impl DirectXRenderer {
 
         let rendered_frame = resources.rendered_frames;
         for surface in surfaces {
+            if let gpui::SurfaceSource::WindowsHole = surface.source {
+                if self.isolated_depth == 0
+                    && let (Some(ctx1), Some(target)) = (
+                        devices.device_context1.as_ref(),
+                        self.active_render_target.as_ref(),
+                    )
+                {
+                    clear_hole(ctx1, target, self.frame_scissor, surface);
+                }
+                continue;
+            }
             let (texture_srvs, color_format, mutex) = match &surface.source {
                 #[cfg(feature = "screen-capture")]
                 gpui::SurfaceSource::WindowsCapture(frame) => {
@@ -3356,21 +3394,57 @@ impl DirectComposition {
         let comp_device = get_comp_device(dxgi_device)?;
         let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
+        let root = unsafe { comp_device.CreateVisual() }?;
+        let native = unsafe { comp_device.CreateVisual() }?;
+        unsafe {
+            root.AddVisual(&comp_visual, true, None)?;
+            root.AddVisual(&native, false, &comp_visual)?;
+        }
+        let generation =
+            NATIVE_LAYER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        NATIVE_LAYERS.with(|layers| {
+            layers.borrow_mut().insert(
+                hwnd.0 as isize,
+                NativeLayer {
+                    device: comp_device.clone(),
+                    visual: native,
+                    generation,
+                },
+            )
+        });
 
         Ok(Self {
             comp_device,
             comp_target,
             comp_visual,
+            _root: root,
+            hwnd,
+            generation,
         })
     }
 
     pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
         unsafe {
             self.comp_visual.SetContent(swap_chain)?;
-            self.comp_target.SetRoot(&self.comp_visual)?;
+            self.comp_target.SetRoot(&self._root)?;
             self.comp_device.Commit()?;
         }
         Ok(())
+    }
+}
+
+impl Drop for DirectComposition {
+    fn drop(&mut self) {
+        NATIVE_LAYERS.with(|layers| {
+            let mut layers = layers.borrow_mut();
+            let key = self.hwnd.0 as isize;
+            if layers
+                .get(&key)
+                .is_some_and(|layer| layer.generation == self.generation)
+            {
+                layers.remove(&key);
+            }
+        });
     }
 }
 
@@ -3723,6 +3797,26 @@ fn damage_enabled(devices: &DirectXRendererDevices) -> bool {
     let disabled =
         std::env::var_os(DISABLE_DAMAGE).is_some_and(|value| !value.is_empty() && value != "0");
     !disabled && devices.device_context1.is_some()
+}
+
+/// Hydra patch: a `SurfaceSource::WindowsHole` clears its bounds, within its content mask and
+/// the redrawn rectangle, so the native layer below the swap chain shows.
+fn clear_hole(
+    ctx1: &ID3D11DeviceContext1,
+    target: &ID3D11RenderTargetView,
+    scissor: RECT,
+    surface: &PaintSurface,
+) {
+    let bounds = surface.bounds.intersect(&surface.content_mask.bounds);
+    let rect = RECT {
+        left: (bounds.origin.x.0.round() as i32).max(scissor.left),
+        top: (bounds.origin.y.0.round() as i32).max(scissor.top),
+        right: ((bounds.origin.x.0 + bounds.size.width.0).round() as i32).min(scissor.right),
+        bottom: ((bounds.origin.y.0 + bounds.size.height.0).round() as i32).min(scissor.bottom),
+    };
+    if rect.right > rect.left && rect.bottom > rect.top {
+        unsafe { ctx1.ClearView(target, &[0.0; 4], Some(&[rect])) };
+    }
 }
 
 fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {

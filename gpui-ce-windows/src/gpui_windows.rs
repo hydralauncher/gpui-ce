@@ -42,6 +42,7 @@ pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
 pub use directx_devices::{RenderingMode, set_rendering_mode, skipped_legacy_gpu};
+pub use directx_renderer::{NativeLayer, native_layer};
 pub use offscreen::{DirectXOffscreenRenderer, ReadbackView};
 pub use platform::WindowsPlatform;
 
