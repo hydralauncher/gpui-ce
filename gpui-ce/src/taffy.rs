@@ -7,6 +7,7 @@ use crate::{
         round_to_device_pixel,
     },
 };
+use scheduler::Instant;
 use std::{
     any::Any,
     cell::{Cell, OnceCell, RefCell},
@@ -14,6 +15,7 @@ use std::{
     ops::Range,
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 use taffy::{
     BlockContext, Cache, CacheTree, Layout, LayoutBlockContainer, LayoutFlexboxContainer,
@@ -116,6 +118,11 @@ pub(crate) type IslandId = u32;
 /// The window's own island, for nodes requested outside any view. Cleared every frame.
 const WINDOW_ISLAND: IslandId = 0;
 
+const MIN_NODES: usize = 64;
+const SPARE_ROOM_DIVISOR: usize = 8;
+const MAX_SPARE_FACTOR: usize = 4;
+const SPARE_KEPT_FOR: Duration = Duration::from_millis(100);
+
 #[derive(Default)]
 struct Island {
     nodes: Vec<Node>,
@@ -165,6 +172,8 @@ pub struct TaffyLayoutEngine {
     bounds_epoch: u64,
     /// Islands rendered this frame.
     rendered: Vec<IslandId>,
+    spare: Vec<Node>,
+    last_clear: Option<Instant>,
     /// Measured nodes that inherited a layout, which must give their elements the measurement
     /// they would have made.
     replays: Vec<LayoutId>,
@@ -185,6 +194,8 @@ impl TaffyLayoutEngine {
             computed_available_spaces: Vec::new(),
             bounds_epoch: 0,
             rendered: Vec::new(),
+            spare: Vec::new(),
+            last_clear: None,
             replays: Vec::new(),
             chromium_snapping: false,
         }
@@ -215,6 +226,11 @@ impl TaffyLayoutEngine {
         self.replays.clear();
         self.computed_available_spaces.clear();
         self.bounds_epoch += 1;
+        let now = Instant::now();
+        let last = self.last_clear.replace(now);
+        if last.is_none_or(|last| now.duration_since(last) > SPARE_KEPT_FOR) {
+            self.spare = Vec::new();
+        }
     }
 
     /// Creates an empty island for a view.
@@ -233,9 +249,15 @@ impl TaffyLayoutEngine {
     /// match the island's previous nodes keep their layout.
     pub(crate) fn begin_island(&mut self, island: IslandId) {
         let island_state = &mut self.islands[island as usize];
-        // Swap the buffers so both keep their capacity across renders.
-        std::mem::swap(&mut island_state.previous, &mut island_state.nodes);
-        island_state.nodes.clear();
+        let count = island_state.nodes.len();
+        let expected = count + count / SPARE_ROOM_DIVISOR;
+        let fits = expected..=expected.max(MIN_NODES) * MAX_SPARE_FACTOR;
+        let nodes = if fits.contains(&self.spare.capacity()) {
+            std::mem::take(&mut self.spare)
+        } else {
+            Vec::with_capacity(expected)
+        };
+        island_state.previous = std::mem::replace(&mut island_state.nodes, nodes);
         island_state.root = None;
         island_state.resolved_with = None;
         island_state.changed = true;
@@ -244,8 +266,13 @@ impl TaffyLayoutEngine {
     }
 
     pub(crate) fn end_island(&mut self) {
-        if let Some(island) = self.current.pop() {
-            self.islands[island as usize].previous.clear();
+        let Some(island) = self.current.pop() else {
+            return;
+        };
+        let mut previous = std::mem::take(&mut self.islands[island as usize].previous);
+        previous.clear();
+        if previous.capacity() > self.spare.capacity() {
+            self.spare = previous;
         }
     }
 

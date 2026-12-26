@@ -29,7 +29,10 @@ use windows::{
             Power::*,
             SystemInformation::*,
             SystemServices::POWER_REQUEST_CONTEXT_VERSION,
-            Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
+            Threading::{
+                GetCurrentThread, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
+                REASON_CONTEXT_0, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            },
         },
         UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
@@ -42,9 +45,14 @@ use gpui::*;
 struct TrackedWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
+    frame_requester: FrameRequester,
 }
 
 impl TrackedWindow {
+    fn shows_frames(&self) -> bool {
+        unsafe { IsWindowVisible(self.as_raw()).as_bool() && !IsIconic(self.as_raw()).as_bool() }
+    }
+
     fn as_raw(&self) -> HWND {
         self.handle.as_raw()
     }
@@ -69,6 +77,7 @@ pub struct WindowsPlatform {
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
     /// as resizing them has failed, causing us to have lost at least the render target.
     invalidate_devices: Arc<AtomicBool>,
+    frame_demand: Arc<FrameDemand>,
     handle: HWND,
     suspend_resume_notification: RefCell<Option<HPOWERNOTIFY>>,
     disable_direct_composition: bool,
@@ -283,6 +292,7 @@ impl WindowsPlatform {
             has_package_identity: has_package_identity(),
             drop_target_helper,
             invalidate_devices: Arc::new(AtomicBool::new(false)),
+            frame_demand: Arc::new(FrameDemand::default()),
             app_identity: RefCell::new(None),
             system_notifications: RefCell::new(SystemNotificationState::new()),
         })
@@ -315,6 +325,7 @@ impl WindowsPlatform {
             disable_direct_composition: self.disable_direct_composition,
             directx_devices: self.inner.state.directx_devices.borrow().clone().unwrap(),
             invalidate_devices: self.invalidate_devices.clone(),
+            frame_requester: FrameRequester::new(self.frame_demand.clone()),
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
         }
     }
@@ -424,6 +435,7 @@ impl WindowsPlatform {
             // Not joined: the thread can be sending this thread a message. It exits after its
             // next vsync, and drops its reference to the devices then.
             stop.store(true, Ordering::Release);
+            self.frame_demand.wake();
         }
         if let Some(text_system) = &self.direct_write_text_system {
             text_system.release_gpu();
@@ -446,18 +458,29 @@ impl WindowsPlatform {
         let all_windows = Arc::downgrade(&self.raw_window_handles);
         let text_system = Arc::downgrade(direct_write_text_system);
         let invalidate_devices = self.invalidate_devices.clone();
+        let frame_demand = self.frame_demand.clone();
 
         std::thread::Builder::new()
             .name("VSyncProvider".to_owned())
             .spawn(move || {
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL).log_err()
+                };
                 let vsync_provider = VSyncProvider::new();
+                let mut pacer = FramePacer::new(frame_demand);
                 // Hydra patch: on WARP (Direct3D on the CPU) windows draw at most 30 times a
                 // second, whatever the display's refresh rate: each frame costs CPU time the
                 // app needs.
                 let mut software = is_software_adapter(&directx_device.adapter);
                 let mut last_redraw: Option<std::time::Instant> = None;
                 loop {
-                    let signal_source = vsync_provider.wait_for_vsync();
+                    let signal_source = pacer.wait(&vsync_provider, || {
+                        all_windows.upgrade().is_some_and(|windows| {
+                            windows.read().iter().any(|window| {
+                                window.frame_requester.is_pending() && window.shows_frames()
+                            })
+                        })
+                    });
                     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
                     if stop.load(Ordering::Acquire) {
                         break;
@@ -491,9 +514,7 @@ impl WindowsPlatform {
                     for hwnd in all_windows.read().iter() {
                         unsafe {
                             if let Some(signal_at) = signal_at {
-                                if IsWindowVisible(hwnd.as_raw()).as_bool()
-                                    && !IsIconic(hwnd.as_raw()).as_bool()
-                                {
+                                if hwnd.shows_frames() {
                                     hwnd.frame_signal.record(signal_at, signal_source);
                                 } else {
                                     // Hidden windows may not consume WM_PAINT until shown again.
@@ -791,7 +812,9 @@ impl Platform for WindowsPlatform {
         self.raw_window_handles.write().push(TrackedWindow {
             handle: handle.into(),
             frame_signal: window.state.frame_signal.clone(),
+            frame_requester: window.state.frame_requester.clone(),
         });
+        self.frame_demand.wake();
 
         Ok(Box::new(window))
     }
@@ -1440,6 +1463,7 @@ impl Drop for WindowsPlatform {
     fn drop(&mut self) {
         if let Some(stop) = self.vsync_stop.borrow_mut().take() {
             stop.store(true, Ordering::Release);
+            self.frame_demand.wake();
         }
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
@@ -1468,6 +1492,7 @@ pub(crate) struct WindowCreationInfo {
     /// Flag to instruct the `VSyncProvider` thread to invalidate the directx devices
     /// as resizing them has failed, causing us to have lost at least the render target.
     pub(crate) invalidate_devices: Arc<AtomicBool>,
+    pub(crate) frame_requester: FrameRequester,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
 }

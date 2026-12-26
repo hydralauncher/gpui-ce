@@ -23,8 +23,8 @@ impl Default for EditableTextHistory {
     fn default() -> Self {
         Self {
             grouping_interval: DEFAULT_GROUP_INTERVAL,
-            undo_stack: Vec::with_capacity(MAX_HISTORY_LEN),
-            redo_stack: Vec::with_capacity(MAX_HISTORY_LEN),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
     }
 }

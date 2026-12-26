@@ -57,6 +57,7 @@ pub struct WindowsWindowState {
 
     pub callbacks: Callbacks,
     pub frame_signal: Arc<PlatformFrameSignal>,
+    pub(crate) frame_requester: FrameRequester,
     pub input_handler: Cell<Option<PlatformInputHandler>>,
     pub ime_enabled: Cell<bool>,
     pub pending_surrogate: Cell<Option<u16>>,
@@ -128,6 +129,7 @@ impl WindowsWindowState {
         appearance: WindowAppearance,
         disable_direct_composition: bool,
         invalidate_devices: Arc<AtomicBool>,
+        frame_requester: FrameRequester,
         draw_coordinator: Rc<DrawCoordinator>,
     ) -> Result<Self> {
         let scale_factor = {
@@ -174,6 +176,7 @@ impl WindowsWindowState {
             min_size,
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
+            frame_requester,
             input_handler: Cell::new(input_handler),
             ime_enabled: Cell::new(true),
             pending_surrogate: Cell::new(pending_surrogate),
@@ -285,6 +288,7 @@ impl WindowsWindowInner {
             context.appearance,
             context.disable_direct_composition,
             context.invalidate_devices.clone(),
+            context.frame_requester.clone(),
             context.draw_coordinator.clone(),
         )?;
 
@@ -436,6 +440,7 @@ struct WindowCreateContext {
     disable_direct_composition: bool,
     directx_devices: DirectXDevices,
     invalidate_devices: Arc<AtomicBool>,
+    frame_requester: FrameRequester,
     draw_coordinator: Rc<DrawCoordinator>,
     parent_hwnd: Option<HWND>,
 }
@@ -464,6 +469,7 @@ impl WindowsWindow {
             disable_direct_composition,
             directx_devices,
             invalidate_devices,
+            frame_requester,
             draw_coordinator,
         } = creation_info;
         register_window_class(icon);
@@ -549,6 +555,7 @@ impl WindowsWindow {
             disable_direct_composition,
             directx_devices,
             invalidate_devices,
+            frame_requester,
             draw_coordinator,
             parent_hwnd,
         };
@@ -1132,6 +1139,15 @@ impl PlatformWindow for WindowsWindow {
                 LPARAM(&points as *const _ as isize),
             )
         };
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let requester = self.state.frame_requester.clone();
+        Some(Rc::new(move || requester.request()))
+    }
+
+    fn schedule_frame(&self) {
+        self.state.frame_requester.request();
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {

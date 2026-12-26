@@ -59,7 +59,10 @@ use std::{
     time::Duration,
 };
 
-use super::ImageCacheProvider;
+use super::{
+    ImageCacheProvider,
+    wheel_scroll::{WheelScroll, scroll_smoothly},
+};
 
 mod inline;
 pub(crate) use inline::InlineContent;
@@ -3130,6 +3133,7 @@ pub struct Interactivity {
     pub(crate) scroll_anchor: Option<ScrollAnchor>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
+    pub(crate) wheel_scroll: Option<Rc<RefCell<WheelScroll>>>,
     pub(crate) group: Option<SharedString>,
     /// The base style of the element, before any modifications are applied
     /// by focus, active, etc.
@@ -3297,6 +3301,7 @@ impl Interactivity {
                     let scroll_handle_state = scroll_handle.0.borrow();
                     self.scroll_offset = Some(scroll_handle_state.offset.clone());
                     self.ongoing_scroll = Some(scroll_handle_state.ongoing_scroll.clone());
+                    self.wheel_scroll = Some(scroll_handle_state.wheel_scroll.clone());
                 } else if (self.base_style.overflow.x == Some(Overflow::Scroll)
                     || self.base_style.overflow.y == Some(Overflow::Scroll))
                     && let Some(element_state) = element_state.as_mut()
@@ -3311,6 +3316,12 @@ impl Interactivity {
                         element_state
                             .ongoing_scroll
                             .get_or_insert_with(|| Rc::new(RefCell::new(OngoingScroll::default())))
+                            .clone(),
+                    );
+                    self.wheel_scroll = Some(
+                        element_state
+                            .wheel_scroll
+                            .get_or_insert_with(Rc::default)
                             .clone(),
                     );
                 }
@@ -3549,6 +3560,9 @@ impl Interactivity {
                 scroll_offset.y = scroll_offset.y.clamp(-scroll_max.y, px(0.));
             }
 
+            if let Some(wheel_scroll) = &self.wheel_scroll {
+                wheel_scroll.borrow_mut().max_offset = scroll_max;
+            }
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
                 scroll_handle_state.max_offset = scroll_max;
                 scroll_handle_state.bounds = bounds;
@@ -4432,6 +4446,7 @@ impl Interactivity {
     ) {
         if let Some(scroll_offset) = self.scroll_offset.clone() {
             let ongoing_scroll = self.ongoing_scroll.clone();
+            let wheel_scroll = self.wheel_scroll.clone();
             let overflow = style.overflow;
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
@@ -4440,8 +4455,6 @@ impl Interactivity {
             let current_view = window.current_view();
             window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
-                    let mut scroll_offset = scroll_offset.borrow_mut();
-                    let old_scroll_offset = *scroll_offset;
                     let mut delta = event.delta.pixel_delta(line_height);
 
                     if restrict_scroll_to_axis
@@ -4478,6 +4491,22 @@ impl Interactivity {
                             delta_x = Pixels::ZERO;
                         }
                     }
+                    if cx.smooth_wheel_scrolling()
+                        && !event.delta.precise()
+                        && let Some(wheel_scroll) = &wheel_scroll
+                    {
+                        scroll_smoothly(
+                            wheel_scroll,
+                            &scroll_offset,
+                            point(delta_x, delta_y),
+                            Some(current_view),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+                    let mut scroll_offset = scroll_offset.borrow_mut();
+                    let old_scroll_offset = *scroll_offset;
                     scroll_offset.y += delta_y;
                     scroll_offset.x += delta_x;
                     if *scroll_offset != old_scroll_offset {
@@ -4812,6 +4841,7 @@ pub struct InteractiveElementState {
     pub(crate) pending_keyboard_down: Option<Rc<RefCell<Option<u64>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
+    wheel_scroll: Option<Rc<RefCell<WheelScroll>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
     pub(crate) style_transitions: Option<Box<StyleTransitionState>>,
 
@@ -5429,6 +5459,7 @@ struct ScrollHandleState {
     revision: crate::Revision,
     offset: Rc<RefCell<Point<Pixels>>>,
     ongoing_scroll: Rc<RefCell<OngoingScroll>>,
+    wheel_scroll: Rc<RefCell<WheelScroll>>,
     bounds: Bounds<Pixels>,
     max_offset: Point<Pixels>,
     child_bounds: Vec<Bounds<Pixels>>,
@@ -5488,6 +5519,26 @@ impl ScrollHandle {
     /// at the top and becomes more negative as the content scrolls up or to the left.
     pub fn offset(&self) -> Point<Pixels> {
         *self.0.borrow().offset.borrow()
+    }
+
+    /// Hydra patch: scrolls by `delta` as a wheel notch does. The move is eased when
+    /// [`App::set_smooth_wheel_scrolling`] is on, and happens at once otherwise.
+    pub fn scroll_by_wheel(&self, delta: Point<Pixels>, window: &mut Window, cx: &mut App) {
+        if cx.smooth_wheel_scrolling() {
+            let (wheel_scroll, offset) = {
+                let state = self.0.borrow();
+                (state.wheel_scroll.clone(), state.offset.clone())
+            };
+            scroll_smoothly(&wheel_scroll, &offset, delta, None, window, cx);
+        } else {
+            let max = self.max_offset();
+            let target = self.offset() + delta;
+            self.set_offset(point(
+                target.x.clamp(-max.x, px(0.)),
+                target.y.clamp(-max.y, px(0.)),
+            ));
+            window.refresh();
+        }
     }
 
     /// Returns the largest offset the element can scroll to. The values are the distances the content can move, as positive values.

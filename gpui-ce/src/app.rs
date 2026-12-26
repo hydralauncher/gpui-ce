@@ -1063,6 +1063,7 @@ pub struct App {
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
+    smooth_wheel_scrolling: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
     /// Whether the app was created by [`Application::new_inaccessible`]. No
@@ -1179,6 +1180,7 @@ impl App {
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
+                smooth_wheel_scrolling: false,
                 synced_animation_epoch,
                 accessibility_force_disabled: false,
                 accessibility_forced: false,
@@ -1526,6 +1528,19 @@ impl App {
             self.reduce_motion = reduce_motion;
             self.refresh_windows();
         }
+    }
+
+    /// Hydra patch: whether scrolling elements ease each wheel notch instead of jumping.
+    pub fn smooth_wheel_scrolling(&self) -> bool {
+        self.smooth_wheel_scrolling
+    }
+
+    /// Hydra patch: sets whether scrolling elements ease each wheel notch instead of jumping.
+    ///
+    /// The distance of a notch stays the same, and trackpads keep moving the content directly.
+    /// It defaults to `false`.
+    pub fn set_smooth_wheel_scrolling(&mut self, smooth: bool) {
+        self.smooth_wheel_scrolling = smooth;
     }
 
     /// Redraws every window once the current update finishes.

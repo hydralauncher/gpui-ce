@@ -205,6 +205,33 @@ Limits, by design or left for later:
   uploads in `paint_image` / `paint_svg` / `paint_glyph_from_atlas` keep the
   accounting.
 
+### Images give their pixels back (2026-12-24)
+
+A drawn image was in memory twice: its tile in the window's atlas and its
+frame in the `RenderImage`, which only a window without the tile (or a
+caller reading the pixels) ever needs again.
+
+- `src/assets.rs`: `RenderImage::restored_by(closure)` says how to make an
+  image's frames again, to the byte. Once a window uploaded such an image
+  its pixels leave memory (`uploaded`); `as_bytes` runs the closure when
+  they are gone and returns `None` if it fails or makes frames of another
+  size or delay. `size`, `delay` and `frame_count` never need the pixels.
+  Images without the closure keep them, as before. `as_bytes` returns
+  `FrameBytes` (derefs to `[u8]`, holds the pixels while it lives), and
+  `bytes_in_memory` returns them only if nothing has to be made again. The
+  image bytes of `memory_stats()` count the pixels in memory. `into_frames`
+  takes the frames out of an image nothing else holds, so a playing clip can
+  write its next frame into the last one's memory.
+- `src/window.rs` (`paint_image`): an image with one frame gives its pixels
+  back after its upload. Another window, or the same one after its atlas was
+  lost, makes them again as it paints, on the UI thread, so the closure has
+  to be quick. When that fails the image isn't painted and a warning is
+  logged. `fill_shared_tile` and `show_shared_frame` read `FrameBytes`.
+- `src/window.rs` (`Window::upload_image`): puts such an image in the
+  window's atlas before anything paints it, so a picture decoded ahead (the
+  next slide, a row below the fold) gives its pixels back too and still
+  paints at once. Images that keep their pixels are left alone.
+
 ### Animated images on screen (2026-11-12)
 
 - `src/elements/img.rs` (`Img::paint`) + `src/window.rs`
@@ -258,6 +285,36 @@ and each frame was a new atlas tile.
   lands before the next frame draws (that renderer draws the whole window).
   It replaces the uploads still queued for the tile: they piled up, a picture
   each, while an animation played and the compositor asked for no frames.
+
+### Images in endless motion move without a draw (2026-12-25)
+
+A picture that never stops moving (Big Picture's drifting hero art, a
+completed card's shine) drew its whole view again for every frame.
+
+- `src/window.rs`: `Window::paint_movable_image(bounds, corners, image,
+  placement)` paints an image at an `ImagePlacement` (offset, transform,
+  opacity) and returns a `MovableImage`. `Window::move_image(movable,
+  placement)` places it elsewhere in the window's last scene and presents
+  that scene again, with no render, layout or paint. It returns `false`,
+  changing nothing, when the window isn't presenting its frames or the last
+  frame didn't paint the image: the app notifies the view, as before.
+- `src/scene.rs`: `PaintOperation::Movable` marks such an image's sprite with
+  an id of that paint and the area it can move in, and survives replays. The
+  scene finds the sprite by the id and writes the bounds a paint would have
+  given it. The sprite keeps its draw order, which counts it as covering the
+  whole area.
+
+### Layout and element memory follows the draws (2026-12-25)
+
+Every view kept two buffers of layout nodes and the element arena kept
+every chunk a draw ever needed, so one visit to a big page stayed in memory.
+
+- `src/taffy.rs`: the islands share one spare buffer instead of keeping a
+  second one each. A new buffer has room for the last one's nodes and an
+  eighth more.
+- `src/arena.rs`: chunks after the first stay only while clears follow each
+  other within 100 ms (scrolling, animations). The spare layout buffer goes
+  by the same rule.
 
 ### Opacity groups, opt-in (2026-11-12)
 
@@ -444,6 +501,8 @@ the GPU as NV12; this does the same.
   paints its slot once; each new frame goes into the slot and only presents.
   Hydra's game page re-rendered (render, layout, paint of the whole page) for
   every trailer frame: the process went from 24% to 9% of a core.
+  `WindowsVideoSlot::clear` empties the slot, for a clip that changes to
+  frames it paints itself (the home banner, when the GPU gives up).
 
 ### Hover styles follow the hit test in every pass (2026-12-08)
 
@@ -871,6 +930,7 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
   to weigh them); `GPUI_D3D_FLAGS=0x8` creates the device with
   `D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS` (WARP on one
   thread: about a quarter less CPU in the VM, slower large redraws);
+  the variable replaces the extra flags, which on a GPU are 0x8 already;
   `GPUI_DAMAGE_STATS=1` also reports the quad pixels rasterized per redrawn
   pixel and the quad instances per frame, `=4` the quads covering a tenth of
   each redrawn rectangle or more; `GPUI_STARTUP_STATS=1` prints, in
@@ -898,6 +958,37 @@ The crates.io release (src, Cargo.toml, LICENSE), used through
   `GPUI_SIMULATE_LEGACY_AMD=1` (testing) treats every GPU as a legacy one.
   `DirectXOffscreenRenderer::new(Some(luid))` still draws on the adapter it
   is given.
+
+### A GPU's device keeps no driver threads (2026-12-25)
+
+- `src/directx_devices.rs` (`extra_device_flags`): a hardware device is
+  created with `D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`.
+  NVIDIA's driver otherwise starts about 30 worker threads, which cost Hydra
+  about 25 MB. WARP is created as before: its threads rasterize.
+- `../gpui-ce-elements/src/editable_text/history.rs`: the undo and redo
+  stacks grow as needed instead of reserving 1000 entries each, about 250 KB
+  per text field.
+
+### The vsync thread sleeps while no frame is wanted (2026-12-24)
+
+- `src/vsync.rs` (`FrameDemand`, `FrameRequester`, `FramePacer`),
+  `src/platform.rs` (`begin_vsync_thread`): the `VSyncProvider` thread woke on
+  every display refresh and invalidated every window, idle or not. It now does
+  so only while a window wants a frame and for three vsyncs after that, so a
+  running animation is paced exactly as before. Then it sleeps until the next
+  request, which is drawn on the next vsync, as before. While it sleeps it
+  still invalidates the windows four times a second, which also finds a lost
+  device.
+- `src/window.rs`: `frame_waker` and `schedule_frame`, which GPUI already
+  calls for every frame it wants (a dirty window, a next-frame callback, a
+  scene to present). `src/events.rs` asks for a frame itself when a draw is
+  deferred, the devices are lost or invalidated, the window is shown or
+  restored, a new window is still cloaked, or a touchpad gesture runs.
+- `src/direct_manipulation.rs`: gestures are read once per frame, so frames
+  keep coming for ten seconds after the last touch or movement.
+- `../gpui-ce/src/window.rs`: a draw request skipped inside another draw wakes
+  the platform again, and on Windows fast input keeps presenting for its
+  second, both of which the constant invalidation did before.
 
 ## gpui_ce_wgpu 0.3.0 (`../gpui-ce-wgpu`)
 
@@ -1310,3 +1401,17 @@ Apache-2.0 license file copied from gpui-ce-windows), used through
   `WindowsScreenCaptureFrame` / `WindowsCapture` behind the `screen-capture`
   feature (forwarded by `gpui_ce_wgpu/wgpu-surfaces`) so `windows 0.61` isn't
   compiled when `screen-capture` is disabled.
+
+## Eased wheel scrolling (opt-in)
+
+`src/elements/wheel_scroll.rs`, `src/elements/div.rs`, `src/app.rs`
+(2026-12-25): `App::set_smooth_wheel_scrolling(true)`. A wheel notch over an
+`overflow_scroll` element or a `uniform_list` moved its content at once. With
+the option on, the same distance is eased over 100 to 200 ms with the curve
+Chromium uses, and notches during the move extend it and keep the speed. Each
+step runs in a next-frame callback, before the views render, so a view that
+reads its `ScrollHandle` sees the offset that is drawn. Offsets are whole
+device pixels. Anything else that sets the offset meanwhile ends the easing.
+Trackpad pixel deltas still move the content directly.
+`ScrollHandle::scroll_by_wheel` does the same move from an app's own handler.
+Default off.

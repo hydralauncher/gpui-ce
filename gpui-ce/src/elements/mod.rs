@@ -11,6 +11,7 @@ mod surface;
 mod svg;
 mod text;
 mod uniform_list;
+mod wheel_scroll;
 
 pub use anchored::*;
 pub use animation::*;

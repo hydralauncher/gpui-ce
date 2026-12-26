@@ -1,3 +1,4 @@
+use scheduler::Instant;
 use std::{
     alloc::{self, handle_alloc_error},
     cell::Cell,
@@ -5,7 +6,11 @@ use std::{
     ops::{Deref, DerefMut},
     ptr::{self, NonNull},
     rc::Rc,
+    time::Duration,
 };
+
+const CHUNKS_KEPT_FOR: Duration = Duration::from_millis(100);
+const CLEARED_ELEMENTS_KEPT: usize = 1024;
 
 struct ArenaElement {
     value: *mut u8,
@@ -90,6 +95,7 @@ pub struct Arena {
     current_chunk_index: usize,
     chunk_size: NonZeroUsize,
     scope_depth: usize,
+    last_clear: Option<Instant>,
 }
 
 impl Drop for Arena {
@@ -113,6 +119,7 @@ impl Arena {
             current_chunk_index: 0,
             chunk_size,
             scope_depth: 0,
+            last_clear: None,
         }
     }
 
@@ -166,6 +173,12 @@ impl Arena {
             self.chunks[chunk_index].reset();
         }
         self.current_chunk_index = 0;
+        let now = Instant::now();
+        let last = self.last_clear.replace(now);
+        if last.is_none_or(|last| now.duration_since(last) > CHUNKS_KEPT_FOR) {
+            self.chunks.truncate(1);
+            self.elements.shrink_to(CLEARED_ELEMENTS_KEPT);
+        }
     }
 
     /// Stores the value returned by `f` in the arena and returns a handle that dereferences to it.

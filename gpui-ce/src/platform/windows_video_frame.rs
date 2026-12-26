@@ -91,6 +91,11 @@ impl WindowsVideoSlot {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame);
     }
 
+    /// Shows nothing from the next draw or present.
+    pub fn clear(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// The frame shown now.
     pub fn current(&self) -> Option<WindowsVideoFrame> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()

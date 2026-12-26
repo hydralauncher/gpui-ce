@@ -14,6 +14,7 @@ use std::{
     iter::Peekable,
     ops::{Add, Range, Sub},
     slice,
+    sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
 mod plan;
@@ -131,6 +132,31 @@ pub struct Scene {
     /// Hydra patch: `opacity_stack` without the composited opacities (the
     /// LCD text rule's view).
     lcd_opacity_stack: Vec<f32>,
+    movable: Option<MovableSprite>,
+}
+
+static NEXT_MOVABLE_ID: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MovableSprite {
+    id: usize,
+    clip: Bounds<ScaledPixels>,
+}
+
+impl MovableSprite {
+    pub(crate) fn new(clip: Bounds<ScaledPixels>) -> Self {
+        Self {
+            id: NEXT_MOVABLE_ID.fetch_add(1, Relaxed),
+            clip,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MovablePlace {
+    id: usize,
+    sprite: usize,
+    operation: usize,
 }
 
 /// Hydra patch: a composited layer of the LCD text rule.
@@ -444,6 +470,7 @@ impl Scene {
         self.opacity_groups.clear();
         self.lcd_layers.clear();
         self.lcd_opacity_stack.clear();
+        self.movable = None;
         self.transform_stack.clear();
         self.paint_operations.clear();
         self.primitive_bounds.clear();
@@ -467,6 +494,76 @@ impl Scene {
     /// Returns the number of paint operations in this scene, including layer boundaries.
     pub fn len(&self) -> usize {
         self.paint_operations.len()
+    }
+
+    pub(crate) fn set_movable(&mut self, movable: Option<MovableSprite>) {
+        self.movable = movable;
+    }
+
+    pub(crate) fn movable_painted_at(
+        &self,
+        operation: usize,
+    ) -> Option<(PolychromeSprite, MovablePlace)> {
+        match self.paint_operations.get(operation..)? {
+            [
+                PaintOperation::Movable(movable),
+                PaintOperation::Primitive(Primitive::PolychromeSprite(sprite)),
+                ..,
+            ] => Some((
+                *sprite,
+                MovablePlace {
+                    id: movable.id,
+                    sprite: self.polychrome_sprites.len().saturating_sub(1),
+                    operation,
+                },
+            )),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn replace_movable(
+        &mut self,
+        new: PolychromeSprite,
+        place: &mut MovablePlace,
+    ) -> bool {
+        let id = place.id;
+        let is_painted = |operation: &PaintOperation| matches!(operation, PaintOperation::Movable(movable) if movable.id == id);
+        let operations = &mut self.paint_operations;
+        if !operations.get(place.operation).is_some_and(is_painted) {
+            let Some(found) = operations.iter().position(is_painted) else {
+                return false;
+            };
+            place.operation = found;
+        }
+        let Some(PaintOperation::Primitive(Primitive::PolychromeSprite(painted))) =
+            operations.get_mut(place.operation + 1)
+        else {
+            return false;
+        };
+        let old = *painted;
+        let is_old = |sprite: &PolychromeSprite| {
+            sprite.order == old.order
+                && sprite.tile.texture_id == old.tile.texture_id
+                && sprite.tile.tile_id == old.tile.tile_id
+                && sprite.bounds == old.bounds
+                && sprite.element_transform == old.element_transform
+                && sprite.content_mask == old.content_mask
+                && sprite.opacity == old.opacity
+        };
+        let sprites = &mut self.polychrome_sprites;
+        if !sprites.get(place.sprite).is_some_and(is_old) {
+            let Some(found) = sprites.iter().position(is_old) else {
+                return false;
+            };
+            place.sprite = found;
+        }
+        let new = PolychromeSprite {
+            order: old.order,
+            ..new
+        };
+        *painted = new;
+        sprites[place.sprite] = new;
+        true
     }
 
     /// Starts a layer. Every primitive inserted until the matching [`Scene::pop_layer`] receives
@@ -581,9 +678,13 @@ impl Scene {
             });
         }
 
-        let clipped_bounds = primitive
-            .paint_bounds()
-            .intersect(&primitive.content_mask().bounds);
+        let movable = self.movable.take();
+        let clipped_bounds = match movable {
+            Some(movable) => movable.clip,
+            None => primitive
+                .paint_bounds()
+                .intersect(&primitive.content_mask().bounds),
+        };
 
         // Isolation boundaries stay paired even when their clipped region is empty.
         // Each marker sorts above prior content, and its order floor keeps following
@@ -594,7 +695,10 @@ impl Scene {
             return;
         }
         // Hydra patch: draw order follows what the primitive covers on screen.
-        let clipped_bounds = primitive.to_screen(clipped_bounds);
+        let clipped_bounds = match movable {
+            Some(movable) => movable.clip,
+            None => primitive.to_screen(clipped_bounds),
+        };
         if !self.opacity_groups.is_empty() {
             self.track_opacity_group(&primitive, clipped_bounds);
         }
@@ -613,6 +717,8 @@ impl Scene {
                 .flatten()
                 .unwrap_or_else(|| self.primitive_bounds.insert(clipped_bounds))
         };
+        self.paint_operations
+            .extend(movable.map(PaintOperation::Movable));
         self.push_ordered(primitive, order);
     }
 
@@ -705,6 +811,7 @@ impl Scene {
                     // Hydra patch: recorded output already has its opacity and
                     // transform; applying the current ones again doubled them.
                     PaintOperation::Primitive(primitive) => self.insert_prepared(primitive.clone()),
+                    PaintOperation::Movable(movable) => self.movable = Some(*movable),
                     PaintOperation::StartLayer(bounds) => self.push_prepared_layer(*bounds),
                     PaintOperation::EndLayer => self.pop_layer(),
                 }
@@ -741,11 +848,16 @@ impl Scene {
             .insert_with_order(union, shift(orders.end));
 
         self.paint_operations.reserve(operations.len());
+        let mut movable = None;
         for operation in operations {
+            if let PaintOperation::Movable(moving) = operation {
+                movable = Some(*moving);
+            }
             let PaintOperation::Primitive(primitive) = operation else {
                 self.paint_operations.push(operation.clone());
                 continue;
             };
+            let movable = movable.take();
             let mut primitive = primitive.clone();
             if self.is_in_filter_group()
                 && let Primitive::SubpixelSprite(sprite) = primitive
@@ -765,7 +877,8 @@ impl Scene {
                 let clipped = primitive
                     .paint_bounds()
                     .intersect(&primitive.content_mask().bounds);
-                let screen = primitive.to_screen(clipped);
+                let screen =
+                    movable.map_or_else(|| primitive.to_screen(clipped), |movable| movable.clip);
                 self.track_opacity_group(&primitive, screen);
             }
             let order = shift(primitive.order());
@@ -974,7 +1087,11 @@ impl ReplaySummary {
         let (mut min_order, mut max_order) = (u32::MAX, 0);
         let mut first = None;
         let mut has_boundaries = false;
+        let mut movable = None;
         for operation in operations {
+            if let PaintOperation::Movable(moving) = operation {
+                movable = Some(*moving);
+            }
             let PaintOperation::Primitive(primitive) = operation else {
                 continue;
             };
@@ -982,7 +1099,9 @@ impl ReplaySummary {
                 .paint_bounds()
                 .intersect(&primitive.content_mask().bounds);
             // Hydra patch: in window space, as `insert_prepared` orders it.
-            let mut bounds = primitive.to_screen(clipped);
+            let mut bounds = movable
+                .take()
+                .map_or_else(|| primitive.to_screen(clipped), |movable| movable.clip);
             if let Primitive::FilterBoundary(_) = primitive {
                 has_boundaries = true;
                 if bounds.is_empty() {
@@ -1006,6 +1125,7 @@ impl ReplaySummary {
 #[derive(Clone)]
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
+    Movable(MovableSprite),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
 }
@@ -2812,6 +2932,78 @@ mod tests {
         ));
         assert!(commands.next().is_none());
         assert!(!scene.requires_offscreen_rendering());
+    }
+
+    fn boxed(x: f32, width: f32) -> Bounds<ScaledPixels> {
+        Bounds::new(
+            Point::new(scaled(x), scaled(0.0)),
+            Size::new(scaled(width), scaled(100.0)),
+        )
+    }
+
+    fn paint_moving(scene: &mut Scene) -> (PolychromeSprite, MovablePlace) {
+        let first = scene.len();
+        scene.set_movable(Some(MovableSprite::new(full_bounds())));
+        scene.insert_primitive(PolychromeSprite {
+            bounds: boxed(0.0, 20.0),
+            ..polychrome_sprite(0)
+        });
+        scene.set_movable(None);
+        scene.movable_painted_at(first).unwrap()
+    }
+
+    #[test]
+    fn a_replayed_moving_image_stays_below_what_it_can_reach() {
+        for is_layered in [false, true] {
+            let mut painted = Scene::default();
+            let (sprite, mut place) = paint_moving(&mut painted);
+            painted.finish();
+            for _ in 0..2 {
+                let mut scene = Scene::default();
+                if is_layered {
+                    scene.push_layer(boxed(0.0, 10.0));
+                }
+                scene.replay(0..painted.len(), &painted);
+                if is_layered {
+                    scene.pop_layer();
+                    painted = scene;
+                    break;
+                }
+                scene.insert_primitive(Quad {
+                    bounds: boxed(60.0, 20.0),
+                    ..quad()
+                });
+                scene.finish();
+                assert!(scene.quads[0].order > scene.polychrome_sprites[0].order);
+                painted = Scene::default();
+                painted.replay(0..scene.len() - 1, &scene);
+                painted.finish();
+            }
+            let moved = PolychromeSprite {
+                bounds: boxed(60.0, 20.0),
+                ..sprite
+            };
+            assert!(painted.replace_movable(moved, &mut place));
+            assert_eq!(painted.polychrome_sprites[0].bounds, moved.bounds);
+        }
+    }
+
+    #[test]
+    fn a_moving_image_is_not_mistaken_for_another_copy() {
+        let mut scene = Scene::default();
+        let (sprite, mut place) = paint_moving(&mut scene);
+        let mut later = Scene::default();
+        later.insert_primitive(sprite);
+        let (_, mut other) = paint_moving(&mut later);
+        later.finish();
+        assert!(!later.replace_movable(sprite, &mut place));
+        let moved = PolychromeSprite {
+            bounds: boxed(60.0, 20.0),
+            ..sprite
+        };
+        assert!(later.replace_movable(moved, &mut other));
+        assert_eq!(later.polychrome_sprites[0].bounds, sprite.bounds);
+        assert_eq!(later.polychrome_sprites[1].bounds, moved.bounds);
     }
 
     #[test]

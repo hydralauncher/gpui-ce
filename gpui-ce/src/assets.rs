@@ -279,10 +279,82 @@ pub struct RenderImage {
     pub id: ImageId,
     /// The scale factor of this image on render.
     pub(crate) scale_factor: f32,
-    data: SmallVec<[Frame; 1]>,
+    frames: SmallVec<[FrameInfo; 1]>,
+    pixels: parking_lot::Mutex<Option<Arc<FramePixels>>>,
+    restore: Option<Restore>,
     /// Hydra patch: the atlas tile this image draws from, when it shares one
     /// ([`RenderImage::sharing_tile`]).
     shared_tile: Option<ImageId>,
+}
+
+type Restore = Box<dyn Fn() -> Option<SmallVec<[Frame; 1]>> + Send + Sync>;
+
+struct FramePixels {
+    frames: SmallVec<[Frame; 1]>,
+    bytes: usize,
+}
+
+impl FramePixels {
+    fn new(frames: SmallVec<[Frame; 1]>) -> Arc<Self> {
+        let bytes = frames.iter().map(|frame| frame.buffer().as_raw().len()).sum();
+        image_memory::made_pixels(bytes);
+        Arc::new(Self { frames, bytes })
+    }
+}
+
+impl Drop for FramePixels {
+    fn drop(&mut self) {
+        image_memory::released_pixels(self.bytes);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct FrameInfo {
+    width: u32,
+    height: u32,
+    delay: Delay,
+}
+
+impl FrameInfo {
+    fn of(frames: &[Frame]) -> SmallVec<[FrameInfo; 1]> {
+        frames
+            .iter()
+            .map(|frame| {
+                let (width, height) = frame.buffer().dimensions();
+                FrameInfo {
+                    width,
+                    height,
+                    delay: frame.delay(),
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+pub struct FrameBytes {
+    pixels: Arc<FramePixels>,
+    index: usize,
+}
+
+impl std::ops::Deref for FrameBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.pixels.frames[self.index].buffer().as_raw()
+    }
+}
+
+impl PartialEq for FrameBytes {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl fmt::Debug for FrameBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FrameBytes({})", self.len())
+    }
 }
 
 /// The source of every [`ImageId`].
@@ -316,13 +388,49 @@ impl RenderImage {
     /// ```
     pub fn new(data: impl Into<SmallVec<[Frame; 1]>>) -> Self {
         let data = data.into();
-        image_memory::created(&data);
+        let frames = FrameInfo::of(&data);
+        image_memory::created();
         Self {
             id: ImageId(NEXT_IMAGE_ID.fetch_add(1, SeqCst)),
             scale_factor: 1.0,
-            data,
+            frames,
+            pixels: parking_lot::Mutex::new(Some(FramePixels::new(data))),
+            restore: None,
             shared_tile: None,
         }
+    }
+
+    pub fn restored_by(
+        mut self,
+        restore: impl Fn() -> Option<SmallVec<[Frame; 1]>> + Send + Sync + 'static,
+    ) -> Self {
+        self.restore = Some(Box::new(restore));
+        self
+    }
+
+    pub(crate) fn uploaded(&self) {
+        if self.restore.is_some() {
+            self.pixels.lock().take();
+        }
+    }
+
+    pub(crate) fn can_give_pixels_back(&self) -> bool {
+        self.restore.is_some() && self.frames.len() == 1 && !self.shares_tile()
+    }
+
+    pub fn into_frames(self: Arc<Self>) -> Option<SmallVec<[Frame; 1]>> {
+        let image = Arc::into_inner(self)?;
+        let pixels = image.pixels.lock().take()?;
+        let mut pixels = Arc::into_inner(pixels)?;
+        Some(std::mem::take(&mut pixels.frames))
+    }
+
+    pub fn bytes_in_memory(&self, frame_index: usize) -> Option<FrameBytes> {
+        let pixels = self.pixels.lock().clone()?;
+        (frame_index < pixels.frames.len()).then_some(FrameBytes {
+            pixels,
+            index: frame_index,
+        })
     }
 
     /// Hydra patch: a new id for an atlas tile that images share ([`RenderImage::sharing_tile`]).
@@ -353,21 +461,26 @@ impl RenderImage {
     /// Returns the pixels of frame `frame_index` as BGRA bytes, four per pixel, with rows packed and
     /// no padding.
     ///
-    /// Returns `None` if there is no such frame.
-    pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
-        self.data
-            .get(frame_index)
-            .map(|frame| frame.buffer().as_raw().as_slice())
+    /// Returns `None` if there is no such frame, or if its pixels can't be made again.
+    pub fn as_bytes(&self, frame_index: usize) -> Option<FrameBytes> {
+        if frame_index >= self.frames.len() {
+            return None;
+        }
+        if let Some(bytes) = self.bytes_in_memory(frame_index) {
+            return Some(bytes);
+        }
+        let pixels = self.restore.as_ref()?()?;
+        (FrameInfo::of(&pixels) == self.frames).then(|| FrameBytes {
+            pixels: FramePixels::new(pixels),
+            index: frame_index,
+        })
     }
 
     /// Returns the size of frame `frame_index` in device pixels. Returns zero for a missing frame.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
-        self.data
+        self.frames
             .get(frame_index)
-            .map(|frame| {
-                let (width, height) = frame.buffer().dimensions();
-                size(width.into(), height.into())
-            })
+            .map(|frame| size(frame.width.into(), frame.height.into()))
             .unwrap_or_default()
     }
 
@@ -380,15 +493,15 @@ impl RenderImage {
     /// Returns how long to show frame `frame_index` before the next one. Returns 100 ms for a
     /// missing frame.
     pub fn delay(&self, frame_index: usize) -> Delay {
-        self.data
+        self.frames
             .get(frame_index)
-            .map(|frame| frame.delay())
+            .map(|frame| frame.delay)
             .unwrap_or(Delay::from_numer_denom_ms(100, 1))
     }
 
     /// Returns the number of frames. A still image has one. A GIF or animated WebP has one per frame.
     pub fn frame_count(&self) -> usize {
-        self.data.len()
+        self.frames.len()
     }
 }
 
@@ -399,7 +512,7 @@ impl Drop for RenderImage {
     fn drop(&mut self) {
         // an image sharing a tile never had one of its own
         let id = self.shared_tile.is_none().then_some(self.id);
-        image_memory::dropped(id, &self.data);
+        image_memory::dropped(id, self.frames.len());
     }
 }
 
@@ -416,7 +529,7 @@ pub fn release_shared_tile(tile: ImageId) {
 pub struct MemoryStats {
     /// `RenderImage`s alive.
     pub images: usize,
-    /// Their frames' bytes.
+    /// The bytes of their frames' pixels in memory.
     pub image_bytes: usize,
     /// Image frames uploaded to an atlas and not removed.
     pub atlas_image_tiles: usize,
@@ -445,7 +558,7 @@ pub fn memory_stats() -> MemoryStats {
 /// Hydra patch: images alive, and the images dropped that each window still
 /// has to remove from its atlas (a cursor per window into one queue).
 pub(crate) mod image_memory {
-    use super::{Frame, ImageId};
+    use super::ImageId;
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -473,25 +586,27 @@ pub(crate) mod image_memory {
         DROPPED.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn bytes(frames: &[Frame]) -> usize {
-        frames.iter().map(|f| f.buffer().as_raw().len()).sum()
+    pub(crate) fn created() {
+        LIVE.fetch_add(1, Relaxed);
     }
 
-    pub(crate) fn created(frames: &[Frame]) {
-        LIVE.fetch_add(1, Relaxed);
-        LIVE_BYTES.fetch_add(bytes(frames), Relaxed);
+    pub(crate) fn made_pixels(bytes: usize) {
+        LIVE_BYTES.fetch_add(bytes, Relaxed);
+    }
+
+    pub(crate) fn released_pixels(bytes: usize) {
+        LIVE_BYTES.fetch_sub(bytes, Relaxed);
     }
 
     /// `id`: the image's, when it may have tiles of its own in the atlases.
-    pub(crate) fn dropped(id: Option<ImageId>, frames: &[Frame]) {
+    pub(crate) fn dropped(id: Option<ImageId>, frames: usize) {
         LIVE.fetch_sub(1, Relaxed);
-        LIVE_BYTES.fetch_sub(bytes(frames), Relaxed);
         let Some(id) = id else {
             return;
         };
         let mut d = lock();
         if !d.cursors.is_empty() {
-            d.entries.push_back((id, frames.len()));
+            d.entries.push_back((id, frames));
         }
     }
 
@@ -613,7 +728,7 @@ impl fmt::Debug for RenderImage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImageData")
             .field("id", &self.id)
-            .field("size", &self.data.first().map(|f| f.buffer().dimensions()))
+            .field("size", &self.frames.first().map(|f| (f.width, f.height)))
             .finish()
     }
 }

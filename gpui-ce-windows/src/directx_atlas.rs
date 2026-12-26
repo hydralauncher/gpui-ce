@@ -20,6 +20,7 @@ pub(crate) struct DirectXAtlas(Mutex<DirectXAtlasState>);
 const POLYCHROME_BYTES_PER_PIXEL: usize = 4;
 const POLYCHROME_ALPHA_BYTE: usize = 3;
 const OPAQUE_ALPHA: u8 = u8::MAX;
+const PIXELS_PER_ALPHA_CHECK: usize = 64;
 
 /// Hydra patch: whether `bytes`, the pixels of a tile of `kind`, are a picture with no
 /// transparent pixel ([`DirectXAtlas::is_opaque`]).
@@ -27,8 +28,14 @@ fn is_opaque_picture(kind: AtlasTextureKind, bytes: &[u8]) -> bool {
     matches!(kind, AtlasTextureKind::Polychrome)
         && bytes.len() >= POLYCHROME_BYTES_PER_PIXEL
         && bytes
-            .chunks_exact(POLYCHROME_BYTES_PER_PIXEL)
-            .all(|pixel| pixel[POLYCHROME_ALPHA_BYTE] == OPAQUE_ALPHA)
+            .chunks(PIXELS_PER_ALPHA_CHECK * POLYCHROME_BYTES_PER_PIXEL)
+            .all(|run| {
+                run.chunks_exact(POLYCHROME_BYTES_PER_PIXEL)
+                    .fold(OPAQUE_ALPHA, |alpha, pixel| {
+                        alpha & pixel[POLYCHROME_ALPHA_BYTE]
+                    })
+                    == OPAQUE_ALPHA
+            })
 }
 
 struct DirectXAtlasState {
