@@ -1101,6 +1101,78 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_moved_image_is_drawn_as_a_painted_one(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image_with_size(200, 100);
+        let movable = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let at = |step: f32| crate::ImagePlacement {
+            offset: point(px(-120. + 300. * step), px(3. * step)),
+            transform: crate::ElementTransform::translate(px(-10. * step), px(-10. * step))
+                .then_scale(1. + 0.1 * step),
+            opacity: 0.2 + 0.8 * step,
+        };
+        let draw = |window: &mut crate::VisualTestContext, step: f32| {
+            let (image, movable) = (image.clone(), movable.clone());
+            window.draw(
+                point(px(5.), px(7.)),
+                size(px(90.), px(60.)),
+                move |_, _| {
+                    div()
+                        .size_full()
+                        .overflow_hidden()
+                        .opacity(0.5)
+                        .child(
+                            crate::canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    let painted = window
+                                        .paint_movable_image(
+                                            bounds,
+                                            crate::Corners::all(px(4.)),
+                                            image,
+                                            &at(step),
+                                        )
+                                        .unwrap();
+                                    assert!(painted.is_some());
+                                    movable.replace(painted);
+                                },
+                            )
+                            .size_full(),
+                        )
+                        .into_any_element()
+                },
+            );
+        };
+        let drawn = |window: &mut crate::VisualTestContext| {
+            window.update(|window, _| {
+                let sprites = &window.rendered_frame.scene.polychrome_sprites;
+                assert_eq!(sprites.len(), 1);
+                format!("{:?}", sprites[0])
+            })
+        };
+        let steps = [0., 0.25, 0.7, 1.];
+        let painted = steps.map(|step| {
+            draw(window, step);
+            drawn(window)
+        });
+        for from in steps {
+            draw(window, from);
+            for (step, painted) in steps.into_iter().zip(&painted) {
+                assert!(window.update(|window, _| {
+                    window.move_image(movable.borrow_mut().as_mut().unwrap(), &at(step))
+                }));
+                assert_eq!(&drawn(window), painted);
+            }
+        }
+        window.draw(point(px(0.), px(0.)), size(px(90.), px(60.)), |_, _| {
+            div().into_any_element()
+        });
+        assert!(!window.update(|window, _| {
+            window.move_image(movable.borrow_mut().as_mut().unwrap(), &at(0.5))
+        }));
+    }
+
+    #[gpui::test]
     fn image_object_fit_cover_crops_to_element_bounds(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
         let image = test_image_with_size(200, 100);

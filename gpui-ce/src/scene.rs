@@ -131,6 +131,13 @@ pub struct Scene {
     /// Hydra patch: `opacity_stack` without the composited opacities (the
     /// LCD text rule's view).
     lcd_opacity_stack: Vec<f32>,
+    movable_clip: Option<Bounds<ScaledPixels>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PolychromePlace {
+    sprite: usize,
+    operation: usize,
 }
 
 /// Hydra patch: a composited layer of the LCD text rule.
@@ -444,6 +451,7 @@ impl Scene {
         self.opacity_groups.clear();
         self.lcd_layers.clear();
         self.lcd_opacity_stack.clear();
+        self.movable_clip = None;
         self.transform_stack.clear();
         self.paint_operations.clear();
         self.primitive_bounds.clear();
@@ -467,6 +475,73 @@ impl Scene {
     /// Returns the number of paint operations in this scene, including layer boundaries.
     pub fn len(&self) -> usize {
         self.paint_operations.len()
+    }
+
+    pub(crate) fn set_movable_clip(&mut self, clip: Option<Bounds<ScaledPixels>>) {
+        self.movable_clip = clip;
+    }
+
+    pub(crate) fn polychrome_painted_at(
+        &self,
+        operation: usize,
+    ) -> Option<(PolychromeSprite, PolychromePlace)> {
+        match self.paint_operations.get(operation)? {
+            PaintOperation::Primitive(Primitive::PolychromeSprite(sprite)) => Some((
+                *sprite,
+                PolychromePlace {
+                    sprite: self.polychrome_sprites.len().saturating_sub(1),
+                    operation,
+                },
+            )),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn replace_polychrome(
+        &mut self,
+        old: &PolychromeSprite,
+        new: PolychromeSprite,
+        place: &mut PolychromePlace,
+    ) -> bool {
+        let is_old = |sprite: &PolychromeSprite| {
+            sprite.tile.texture_id == old.tile.texture_id
+                && sprite.tile.tile_id == old.tile.tile_id
+                && sprite.bounds == old.bounds
+                && sprite.element_transform == old.element_transform
+                && sprite.content_mask == old.content_mask
+                && sprite.opacity == old.opacity
+        };
+        let is_old_operation = |operation: &PaintOperation| match operation {
+            PaintOperation::Primitive(Primitive::PolychromeSprite(sprite)) => is_old(sprite),
+            _ => false,
+        };
+        let sprites = &mut self.polychrome_sprites;
+        if !sprites.get(place.sprite).is_some_and(is_old) {
+            let Some(found) = sprites.iter().position(is_old) else {
+                return false;
+            };
+            place.sprite = found;
+        }
+        let order = sprites[place.sprite].order;
+        sprites[place.sprite] = PolychromeSprite { order, ..new };
+        let operations = &mut self.paint_operations;
+        if !operations
+            .get(place.operation)
+            .is_some_and(is_old_operation)
+            && let Some(found) = operations.iter().position(is_old_operation)
+        {
+            place.operation = found;
+        }
+        if let Some(PaintOperation::Primitive(Primitive::PolychromeSprite(sprite))) = operations
+            .get_mut(place.operation)
+            .filter(|operation| is_old_operation(operation))
+        {
+            *sprite = PolychromeSprite {
+                order: sprite.order,
+                ..new
+            };
+        }
+        true
     }
 
     /// Starts a layer. Every primitive inserted until the matching [`Scene::pop_layer`] receives
@@ -581,9 +656,12 @@ impl Scene {
             });
         }
 
-        let clipped_bounds = primitive
-            .paint_bounds()
-            .intersect(&primitive.content_mask().bounds);
+        let clipped_bounds = match self.movable_clip {
+            Some(clip) => clip,
+            None => primitive
+                .paint_bounds()
+                .intersect(&primitive.content_mask().bounds),
+        };
 
         // Isolation boundaries stay paired even when their clipped region is empty.
         // Each marker sorts above prior content, and its order floor keeps following
@@ -594,7 +672,10 @@ impl Scene {
             return;
         }
         // Hydra patch: draw order follows what the primitive covers on screen.
-        let clipped_bounds = primitive.to_screen(clipped_bounds);
+        let clipped_bounds = match self.movable_clip {
+            Some(clip) => clip,
+            None => primitive.to_screen(clipped_bounds),
+        };
         if !self.opacity_groups.is_empty() {
             self.track_opacity_group(&primitive, clipped_bounds);
         }

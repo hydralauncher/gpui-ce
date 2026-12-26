@@ -26,9 +26,13 @@ const OPAQUE_ALPHA: u8 = u8::MAX;
 fn is_opaque_picture(kind: AtlasTextureKind, bytes: &[u8]) -> bool {
     matches!(kind, AtlasTextureKind::Polychrome)
         && bytes.len() >= POLYCHROME_BYTES_PER_PIXEL
-        && bytes
-            .chunks_exact(POLYCHROME_BYTES_PER_PIXEL)
-            .all(|pixel| pixel[POLYCHROME_ALPHA_BYTE] == OPAQUE_ALPHA)
+        && bytes.chunks(64 * POLYCHROME_BYTES_PER_PIXEL).all(|run| {
+            run.chunks_exact(POLYCHROME_BYTES_PER_PIXEL)
+                .fold(OPAQUE_ALPHA, |alpha, pixel| {
+                    alpha & pixel[POLYCHROME_ALPHA_BYTE]
+                })
+                == OPAQUE_ALPHA
+        })
 }
 
 struct DirectXAtlasState {

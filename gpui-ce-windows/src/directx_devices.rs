@@ -9,7 +9,8 @@ use windows::Win32::{
             D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
         },
         Direct3D11::{
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG, D3D11_SDK_VERSION,
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG, D3D11_CREATE_DEVICE_FLAG,
+            D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, D3D11_SDK_VERSION,
             D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
         },
         Dxgi::{
@@ -304,7 +305,7 @@ fn warp_device(
         D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_DEBUG
     } else {
         D3D11_CREATE_DEVICE_BGRA_SUPPORT
-    } | extra_device_flags();
+    } | extra_device_flags(true);
     unsafe {
         D3D11CreateDevice(
             None,
@@ -325,9 +326,8 @@ fn warp_device(
     Ok((adapter, device, context, feature_level, factory))
 }
 
-/// Hydra patch (measuring): `GPUI_D3D_FLAGS` (a number, `0x` for hex) adds device creation
-/// flags, such as 0x8 (`D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS`).
-fn extra_device_flags() -> windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG {
+/// Hydra patch: `GPUI_D3D_FLAGS` (a number, `0x` for hex) replaces the extra device flags.
+fn extra_device_flags(is_software: bool) -> D3D11_CREATE_DEVICE_FLAG {
     let value = std::env::var("GPUI_D3D_FLAGS").ok().and_then(|v| {
         let v = v.trim();
         match v.strip_prefix("0x") {
@@ -335,7 +335,11 @@ fn extra_device_flags() -> windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DE
             None => v.parse().ok(),
         }
     });
-    windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG(value.unwrap_or(0) as _)
+    match value {
+        Some(value) => D3D11_CREATE_DEVICE_FLAG(value as _),
+        None if is_software => D3D11_CREATE_DEVICE_FLAG(0),
+        None => D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
+    }
 }
 
 #[inline]
@@ -350,7 +354,7 @@ fn get_device(
         D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_DEBUG
     } else {
         D3D11_CREATE_DEVICE_BGRA_SUPPORT
-    } | extra_device_flags();
+    } | extra_device_flags(is_software_adapter(adapter));
     unsafe {
         D3D11CreateDevice(
             adapter,

@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gpui::*;
@@ -17,6 +18,7 @@ use crate::*;
 /// because we're using the viewport only for gesture recognition, not for
 /// visual output.
 const DEFAULT_VIEWPORT_SIZE: i32 = 1000;
+const UPDATES_AFTER_TOUCH: Duration = Duration::from_secs(10);
 
 pub(crate) struct DirectManipulationHandler {
     manager: IDirectManipulationManager,
@@ -26,6 +28,7 @@ pub(crate) struct DirectManipulationHandler {
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    last_touch: Cell<Option<Instant>>,
 }
 
 impl DirectManipulationHandler {
@@ -86,6 +89,7 @@ impl DirectManipulationHandler {
                 window,
                 scale_factor,
                 pending_events,
+                last_touch: Cell::new(None),
             })
         }
     }
@@ -94,15 +98,33 @@ impl DirectManipulationHandler {
         self.scale_factor.set(scale_factor);
     }
 
-    pub fn on_pointer_hit_test(&self, wparam: WPARAM) {
+    pub fn on_pointer_hit_test(&self, wparam: WPARAM) -> bool {
         unsafe {
             let pointer_id = wparam.loword() as u32;
             let mut pointer_type = POINTER_INPUT_TYPE::default();
             if GetPointerType(pointer_id, &mut pointer_type).is_ok() && pointer_type == PT_TOUCHPAD
             {
                 self.viewport.SetContact(pointer_id).log_err();
+                self.last_touch.set(Some(Instant::now()));
+                return true;
             }
         }
+        false
+    }
+
+    pub fn needs_updates(&self) -> bool {
+        let Some(last_touch) = self.last_touch.get() else {
+            return false;
+        };
+        let moving = unsafe { self.viewport.GetStatus() }.is_ok_and(|status| {
+            status == DIRECTMANIPULATION_RUNNING || status == DIRECTMANIPULATION_INERTIA
+        });
+        if moving {
+            self.last_touch.set(Some(Instant::now()));
+        } else if last_touch.elapsed() >= UPDATES_AFTER_TOUCH {
+            self.last_touch.set(None);
+        }
+        self.last_touch.get().is_some()
     }
 
     pub fn update(&self) {

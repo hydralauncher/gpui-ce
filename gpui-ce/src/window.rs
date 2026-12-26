@@ -9,8 +9,8 @@ use crate::{
     Keystroke, KeystrokeEvent, LayoutId, Lerp, LineLayoutIndex, Modifiers, ModifiersChangedEvent,
     MonochromeSprite, Motion, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, PaintSurface,
     Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad,
-    RasterizedGlyphFormat, Render, RenderGlyphParams, RenderImage, RenderImageParams,
+    PlatformWindow, Point, PolychromePlace, PolychromeSprite, Priority, PromptButton, PromptLevel,
+    Quad, RasterizedGlyphFormat, Render, RenderGlyphParams, RenderImage, RenderImageParams,
     RenderSvgParams, Replay, ResizeEdge, ResolvedDirection, SMOOTH_SVG_SCALE_FACTOR,
     SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledFilter, ScaledPixels, Scene, Shadow,
     SharedString, Size, StrikethroughStyle, Style, SubpixelSprite, SubscriberSet, Subscription,
@@ -732,6 +732,39 @@ impl ArenaClearNeeded {
         );
         cx.element_arena.borrow_mut().clear();
     }
+}
+
+/// Hydra patch: where [`Window::paint_movable_image`] and [`Window::move_image`] draw an image.
+#[derive(Clone, Debug)]
+pub struct ImagePlacement {
+    /// Moves the image from the bounds it was laid out at.
+    pub offset: Point<Pixels>,
+    /// Transforms it there, as [`Styled::transform`](crate::Styled::transform) does.
+    pub transform: crate::ElementTransform,
+    /// Multiplied into the opacity around it.
+    pub opacity: f32,
+}
+
+impl Default for ImagePlacement {
+    fn default() -> Self {
+        Self {
+            offset: Point::default(),
+            transform: crate::ElementTransform::default(),
+            opacity: 1.0,
+        }
+    }
+}
+
+/// Hydra patch: an image painted with [`Window::paint_movable_image`], which
+/// [`Window::move_image`] can move without drawing the view again.
+pub struct MovableImage {
+    sprite: PolychromeSprite,
+    opacity: f32,
+    place: PolychromePlace,
+    bounds: Bounds<Pixels>,
+    around: TransformationMatrix,
+    mask: ContentMask<Pixels>,
+    _image: Arc<RenderImage>,
 }
 
 #[derive(Default)]
@@ -2642,6 +2675,7 @@ impl Window {
                 if draw_in_progress() {
                     log::debug!("deferring re-entrant window draw request");
                     deferred_force_render |= request_frame_options.force_render;
+                    invalidator.wake_platform();
                     #[cfg(feature = "profiler")]
                     profiler::journal::record_reentrant_frame_skipped(window_id, Instant::now());
                     return;
@@ -2779,7 +2813,11 @@ impl Window {
                 // after this frame (the window was re-invalidated mid-draw, or
                 // animations scheduled next-frame callbacks), re-arm the frame
                 // source explicitly.
-                if invalidator.is_dirty() || !next_frame_callbacks.borrow().is_empty() {
+                if invalidator.is_dirty()
+                    || !next_frame_callbacks.borrow().is_empty()
+                    || (cfg!(target_os = "windows")
+                        && input_rate_tracker.borrow_mut().is_high_rate())
+                {
                     invalidator.wake_platform();
                 }
                 #[cfg(feature = "profiler")]
@@ -4714,6 +4752,10 @@ impl Window {
         if !self.element_transform().is_unit() {
             return mask.scale(self.scale_factor());
         }
+        self.cover_mask(mask)
+    }
+
+    fn cover_mask(&self, mask: ContentMask<Pixels>) -> ContentMask<ScaledPixels> {
         ContentMask {
             bounds: self.cover_bounds(mask.bounds),
             fade_out: mask.fade_out.scale(self.scale_factor()),
@@ -7621,27 +7663,36 @@ impl Window {
 
         let atlas = self.atlas_key();
         let mut uploaded = false;
-        let tile = self
-            .sprite_atlas
-            .get_or_insert_with(key.clone(), &mut || {
-                let bytes = data
-                    .as_bytes(frame_index)
-                    .expect("It's the caller's job to pass a valid frame index");
-                crate::assets::atlas_memory::uploaded_image(
-                    atlas,
-                    tile_image,
-                    frame_index,
-                    bytes.len(),
-                );
-                uploaded = true;
-                Ok(Some((data.size(frame_index), Cow::Borrowed(bytes))))
-            })?
-            .expect("Callback above only returns Some");
+        let pixels = std::cell::OnceCell::new();
+        let tile = self.sprite_atlas.get_or_insert_with(key.clone(), &mut || {
+            let Some(bytes) = pixels.get_or_init(|| data.as_bytes(frame_index)) else {
+                return Ok(None);
+            };
+            crate::assets::atlas_memory::uploaded_image(
+                atlas,
+                tile_image,
+                frame_index,
+                bytes.len(),
+            );
+            uploaded = true;
+            Ok(Some((data.size(frame_index), Cow::Borrowed(&**bytes))))
+        })?;
+        let Some(tile) = tile else {
+            assert!(
+                frame_index < data.frame_count(),
+                "It's the caller's job to pass a valid frame index"
+            );
+            log::warn!("the pixels of {data:?} can't be made again");
+            return Ok(());
+        };
         let tile = if data.shares_tile() {
             self.fill_shared_tile(key, tile, &data, uploaded)?
         } else {
             tile
         };
+        if uploaded && data.frame_count() == 1 {
+            data.uploaded();
+        }
 
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
@@ -7787,7 +7838,7 @@ impl Window {
         let bytes = data
             .as_bytes(0)
             .context("a shared tile's image has one frame")?;
-        let tile = match self.sprite_atlas.rewrite(&key, data.size(0), bytes) {
+        let tile = match self.sprite_atlas.rewrite(&key, data.size(0), &bytes) {
             Some(tile) => tile,
             None => {
                 self.sprite_atlas.remove(&key);
@@ -7795,7 +7846,7 @@ impl Window {
                 crate::assets::atlas_memory::uploaded_image(atlas, tile_image, 0, bytes.len());
                 self.sprite_atlas
                     .get_or_insert_with(key, &mut || {
-                        Ok(Some((data.size(0), Cow::Borrowed(bytes))))
+                        Ok(Some((data.size(0), Cow::Borrowed(&*bytes))))
                     })?
                     .context("the atlas didn't take the picture")?
             }
@@ -7848,7 +7899,7 @@ impl Window {
         };
         if self
             .sprite_atlas
-            .rewrite(&key, image.size(0), bytes)
+            .rewrite(&key, image.size(0), &bytes)
             .is_none()
         {
             return false;
@@ -7856,6 +7907,122 @@ impl Window {
         self.shared_tiles.insert(tile_image, image.id);
         self.request_present();
         true
+    }
+
+    /// Hydra patch: paints `image` over `bounds` as `placement` says, and returns what
+    /// [`Window::move_image`] needs to place it elsewhere afterwards, or `None` when nothing
+    /// inside the content mask can show it. Call it during paint.
+    pub fn paint_movable_image(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        image: Arc<RenderImage>,
+        placement: &ImagePlacement,
+    ) -> Result<Option<MovableImage>> {
+        let around = self.element_transform();
+        let mask = self.content_mask();
+        let clip = around
+            .to_scaled(self.scale_factor())
+            .apply_to_mask(self.snapped_content_mask())
+            .bounds;
+        self.next_frame.scene.set_movable_clip(Some(clip));
+        let first = self.next_frame.scene.len();
+        let result = self.paint_image(bounds, bounds, corner_radii, 0.0, image.clone(), 0, false);
+        self.next_frame.scene.set_movable_clip(None);
+        result?;
+        let Some((sprite, place)) = self.next_frame.scene.polychrome_painted_at(first) else {
+            return Ok(None);
+        };
+        let mut movable = MovableImage {
+            sprite,
+            opacity: sprite.opacity,
+            place,
+            bounds,
+            around,
+            mask,
+            _image: image,
+        };
+        if let Some(placed) = self.place_image(&movable, placement) {
+            self.next_frame
+                .scene
+                .replace_polychrome(&movable.sprite, placed, &mut movable.place);
+            movable.sprite = placed;
+        }
+        Ok(Some(movable))
+    }
+
+    /// Hydra patch: places an image the last frame painted with [`Window::paint_movable_image`]
+    /// as `placement` says, with no render, layout or paint: the next frame draws the window's
+    /// last scene again ([`Window::request_present`]) with the image where a paint would put
+    /// it. For an image in endless motion, which would otherwise draw its whole view every
+    /// frame. It keeps its place in the draw order, which counts it as covering the content mask
+    /// it was painted in.
+    ///
+    /// Returns `false`, and changes nothing, when the window isn't presenting its frames
+    /// ([`Window::is_visible`]) or the last frame didn't paint the image: notify the view that
+    /// paints it instead.
+    pub fn move_image(&mut self, movable: &mut MovableImage, placement: &ImagePlacement) -> bool {
+        if !self.is_visible() {
+            return false;
+        }
+        let Some(placed) = self.place_image(movable, placement) else {
+            return false;
+        };
+        if !self.rendered_frame.scene.replace_polychrome(
+            &movable.sprite,
+            placed,
+            &mut movable.place,
+        ) {
+            return false;
+        }
+        movable.sprite = placed;
+        self.request_present();
+        true
+    }
+
+    fn place_image(
+        &self,
+        movable: &MovableImage,
+        placement: &ImagePlacement,
+    ) -> Option<PolychromeSprite> {
+        let scale_factor = self.scale_factor();
+        let bounds = movable.bounds + placement.offset;
+        let matrix = placement.transform.to_matrix(bounds, self.rem_size());
+        let inverse = matrix.inverse()?;
+        let total = movable.around.compose(matrix);
+        let mut sprite = movable.sprite;
+        sprite.bounds = self.snap_bounds(bounds);
+        sprite.opacity = movable.opacity * placement.opacity.clamp(0.0, 1.0);
+        sprite.element_transform = total.to_scaled(scale_factor);
+        sprite.content_mask = if total.is_unit() {
+            self.cover_mask(movable.mask)
+        } else {
+            inverse
+                .apply_to_logical_mask(movable.mask)
+                .scale(scale_factor)
+        };
+        Some(sprite)
+    }
+
+    pub fn upload_image(&mut self, image: &RenderImage) -> Result<()> {
+        if !image.can_give_pixels_back() {
+            return Ok(());
+        }
+        let Some(bytes) = image.bytes_in_memory(0) else {
+            return Ok(());
+        };
+        let key: AtlasKey = RenderImageParams {
+            image_id: image.id,
+            frame_index: 0,
+        }
+        .into();
+        let atlas = self.atlas_key();
+        self.sprite_atlas.get_or_insert_with(key, &mut || {
+            crate::assets::atlas_memory::uploaded_image(atlas, image.id, 0, bytes.len());
+            Ok(Some((image.size(0), Cow::Borrowed(&*bytes))))
+        })?;
+        image.uploaded();
+        Ok(())
     }
 
     /// Hydra patch: the tiles of the images dropped since the last draw
