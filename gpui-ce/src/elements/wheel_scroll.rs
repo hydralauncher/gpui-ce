@@ -1,12 +1,16 @@
 use crate::{App, AppContext, EntityId, IsZero, Pixels, Point, Window, px};
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
-const FRAME_MS: f32 = 1000. / 60.;
+const MS_PER_SECOND: f32 = 1000.;
+const FRAME_MS: f32 = MS_PER_SECOND / 60.;
 const MAX_FRAMES: f32 = 12.;
 const MIN_FRAMES: f32 = 6.;
 const FRAMES_AT_REST: f32 = 14.;
 const PIXELS_PER_FRAME_LESS: f32 = 60.;
 const VELOCITY_BOUND_FACTOR: f32 = 2.5;
+const MIN_DISTANCE: f32 = 0.01;
+const MIN_SPAN_MS: f32 = 1.;
+const MAX_START_SLOPE: f32 = 3.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Motion {
@@ -22,7 +26,7 @@ impl Motion {
         let running = running.filter(|motion| motion.is_running(now));
         let here = running.map_or(offset, |motion| motion.position(now));
         let distance = target - here;
-        if distance.abs() < 0.01 {
+        if distance.abs() < MIN_DISTANCE {
             return None;
         }
         let speed = running.map_or(0., |motion| motion.speed(now));
@@ -33,8 +37,8 @@ impl Motion {
         if keeps_direction {
             span_ms = span_ms.min(distance.abs() / speed.abs() * VELOCITY_BOUND_FACTOR);
         }
-        let span_ms = span_ms.max(1.);
-        let fastest = 3. * distance.abs() / span_ms;
+        let span_ms = span_ms.max(MIN_SPAN_MS);
+        let fastest = MAX_START_SLOPE * distance.abs() / span_ms;
         Some(Motion {
             from: here,
             to: target,
@@ -49,7 +53,8 @@ impl Motion {
     }
 
     fn progress(&self, now: Instant) -> f32 {
-        (now.saturating_duration_since(self.start).as_secs_f32() * 1000. / self.span_ms).min(1.)
+        (now.saturating_duration_since(self.start).as_secs_f32() * MS_PER_SECOND / self.span_ms)
+            .min(1.)
     }
 
     fn is_running(&self, now: Instant) -> bool {

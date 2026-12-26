@@ -1102,13 +1102,18 @@ mod tests {
 
     #[gpui::test]
     fn a_moved_image_is_drawn_as_a_painted_one(cx: &mut TestAppContext) {
+        const COLLAPSED: f32 = 2.;
         let window = cx.add_empty_window();
         let image = test_image_with_size(200, 100);
         let movable = std::rc::Rc::new(std::cell::RefCell::new(None));
         let at = |step: f32| crate::ImagePlacement {
             offset: point(px(-120. + 300. * step), px(3. * step)),
-            transform: crate::ElementTransform::translate(px(-10. * step), px(-10. * step))
-                .then_scale(1. + 0.1 * step),
+            transform: if step == COLLAPSED {
+                crate::ElementTransform::scale(0.)
+            } else {
+                crate::ElementTransform::translate(px(-10. * step), px(-10. * step))
+                    .then_scale(1. + 0.1 * step)
+            },
             opacity: 0.2 + 0.8 * step,
         };
         let draw = |window: &mut crate::VisualTestContext, step: f32| {
@@ -1150,7 +1155,7 @@ mod tests {
                 format!("{:?}", sprites[0])
             })
         };
-        let steps = [0., 0.25, 0.7, 1.];
+        let steps = [0., 0.25, COLLAPSED, 0.7, 1.];
         let painted = steps.map(|step| {
             draw(window, step);
             drawn(window)
@@ -1164,6 +1169,13 @@ mod tests {
                 assert_eq!(&drawn(window), painted);
             }
         }
+        draw(window, COLLAPSED);
+        window.update(|window, _| {
+            assert_eq!(
+                window.rendered_frame.scene.polychrome_sprites[0].opacity,
+                0.
+            )
+        });
         window.draw(point(px(0.), px(0.)), size(px(90.), px(60.)), |_, _| {
             div().into_any_element()
         });

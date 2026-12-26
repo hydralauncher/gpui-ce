@@ -298,8 +298,11 @@ completed card's shine) drew its whole view again for every frame.
   that scene again, with no render, layout or paint. It returns `false`,
   changing nothing, when the window isn't presenting its frames or the last
   frame didn't paint the image: the app notifies the view, as before.
-- `src/scene.rs`: the scene finds such an image's sprite again and writes
-  the bounds a paint would have given it. The sprite keeps its draw order.
+- `src/scene.rs`: `PaintOperation::Movable` marks such an image's sprite with
+  an id of that paint and the area it can move in, and survives replays. The
+  scene finds the sprite by the id and writes the bounds a paint would have
+  given it. The sprite keeps its draw order, which counts it as covering the
+  whole area.
 
 ### Layout and element memory follows the draws (2026-12-25)
 

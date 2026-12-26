@@ -7,14 +7,14 @@ use crate::{
     Global, GlobalElementId, GlyphId, GlyphRenderMode, GpuSpecs, ImageId, InputHandler,
     InputPreference, IntoElement, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent,
     Keystroke, KeystrokeEvent, LayoutId, Lerp, LineLayoutIndex, Modifiers, ModifiersChangedEvent,
-    MonochromeSprite, Motion, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, PaintSurface,
-    Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PolychromePlace, PolychromeSprite, Priority, PromptButton, PromptLevel,
-    Quad, RasterizedGlyphFormat, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, ResolvedDirection, SMOOTH_SVG_SCALE_FACTOR,
-    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledFilter, ScaledPixels, Scene, Shadow,
-    SharedString, Size, StrikethroughStyle, Style, SubpixelSprite, SubscriberSet, Subscription,
-    SystemWindowTab, SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task,
+    MonochromeSprite, Motion, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, MovablePlace,
+    MovableSprite, PaintSurface, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority, PromptButton,
+    PromptLevel, Quad, RasterizedGlyphFormat, Render, RenderGlyphParams, RenderImage,
+    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, ResolvedDirection,
+    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledFilter, ScaledPixels,
+    Scene, Shadow, SharedString, Size, StrikethroughStyle, Style, SubpixelSprite, SubscriberSet,
+    Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task,
     TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
     TextStyleRefinement, ThermalState, TransformationMatrix, Transition, TransitionState,
     Underline, UnderlineStyle, UnicodeBidi, WindowAppearance, WindowBackgroundAppearance,
@@ -760,7 +760,7 @@ impl Default for ImagePlacement {
 pub struct MovableImage {
     sprite: PolychromeSprite,
     opacity: f32,
-    place: PolychromePlace,
+    place: MovablePlace,
     bounds: Bounds<Pixels>,
     around: TransformationMatrix,
     mask: ContentMask<Pixels>,
@@ -7925,12 +7925,14 @@ impl Window {
             .to_scaled(self.scale_factor())
             .apply_to_mask(self.snapped_content_mask())
             .bounds;
-        self.next_frame.scene.set_movable_clip(Some(clip));
+        self.next_frame
+            .scene
+            .set_movable(Some(MovableSprite::new(clip)));
         let first = self.next_frame.scene.len();
         let result = self.paint_image(bounds, bounds, corner_radii, 0.0, image.clone(), 0, false);
-        self.next_frame.scene.set_movable_clip(None);
+        self.next_frame.scene.set_movable(None);
         result?;
-        let Some((sprite, place)) = self.next_frame.scene.polychrome_painted_at(first) else {
+        let Some((sprite, place)) = self.next_frame.scene.movable_painted_at(first) else {
             return Ok(None);
         };
         let mut movable = MovableImage {
@@ -7942,12 +7944,10 @@ impl Window {
             mask,
             _image: image,
         };
-        if let Some(placed) = self.place_image(&movable, placement) {
-            self.next_frame
-                .scene
-                .replace_polychrome(&movable.sprite, placed, &mut movable.place);
-            movable.sprite = placed;
-        }
+        let placed = self.place_image(&movable, placement);
+        self.next_frame
+            .scene
+            .replace_movable(placed, &mut movable.place);
         Ok(Some(movable))
     }
 
@@ -7965,32 +7965,28 @@ impl Window {
         if !self.is_visible() {
             return false;
         }
-        let Some(placed) = self.place_image(movable, placement) else {
-            return false;
-        };
-        if !self.rendered_frame.scene.replace_polychrome(
-            &movable.sprite,
-            placed,
-            &mut movable.place,
-        ) {
+        let placed = self.place_image(movable, placement);
+        if !self
+            .rendered_frame
+            .scene
+            .replace_movable(placed, &mut movable.place)
+        {
             return false;
         }
-        movable.sprite = placed;
         self.request_present();
         true
     }
 
-    fn place_image(
-        &self,
-        movable: &MovableImage,
-        placement: &ImagePlacement,
-    ) -> Option<PolychromeSprite> {
+    fn place_image(&self, movable: &MovableImage, placement: &ImagePlacement) -> PolychromeSprite {
         let scale_factor = self.scale_factor();
         let bounds = movable.bounds + placement.offset;
         let matrix = placement.transform.to_matrix(bounds, self.rem_size());
-        let inverse = matrix.inverse()?;
-        let total = movable.around.compose(matrix);
         let mut sprite = movable.sprite;
+        let Some(inverse) = matrix.inverse() else {
+            sprite.opacity = 0.0;
+            return sprite;
+        };
+        let total = movable.around.compose(matrix);
         sprite.bounds = self.snap_bounds(bounds);
         sprite.opacity = movable.opacity * placement.opacity.clamp(0.0, 1.0);
         sprite.element_transform = total.to_scaled(scale_factor);
@@ -8001,7 +7997,7 @@ impl Window {
                 .apply_to_logical_mask(movable.mask)
                 .scale(scale_factor)
         };
-        Some(sprite)
+        sprite
     }
 
     pub fn upload_image(&mut self, image: &RenderImage) -> Result<()> {

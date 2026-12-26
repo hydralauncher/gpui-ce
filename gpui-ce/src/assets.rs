@@ -287,8 +287,26 @@ pub struct RenderImage {
     shared_tile: Option<ImageId>,
 }
 
-type FramePixels = SmallVec<[Frame; 1]>;
-type Restore = Box<dyn Fn() -> Option<FramePixels> + Send + Sync>;
+type Restore = Box<dyn Fn() -> Option<SmallVec<[Frame; 1]>> + Send + Sync>;
+
+struct FramePixels {
+    frames: SmallVec<[Frame; 1]>,
+    bytes: usize,
+}
+
+impl FramePixels {
+    fn new(frames: SmallVec<[Frame; 1]>) -> Arc<Self> {
+        let bytes = frames.iter().map(|frame| frame.buffer().as_raw().len()).sum();
+        image_memory::made_pixels(bytes);
+        Arc::new(Self { frames, bytes })
+    }
+}
+
+impl Drop for FramePixels {
+    fn drop(&mut self) {
+        image_memory::released_pixels(self.bytes);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 struct FrameInfo {
@@ -311,10 +329,6 @@ impl FrameInfo {
             })
             .collect()
     }
-
-    fn bytes(&self) -> usize {
-        self.width as usize * self.height as usize * 4
-    }
 }
 
 #[derive(Clone)]
@@ -327,7 +341,7 @@ impl std::ops::Deref for FrameBytes {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        self.pixels[self.index].buffer().as_raw()
+        self.pixels.frames[self.index].buffer().as_raw()
     }
 }
 
@@ -375,12 +389,12 @@ impl RenderImage {
     pub fn new(data: impl Into<SmallVec<[Frame; 1]>>) -> Self {
         let data = data.into();
         let frames = FrameInfo::of(&data);
-        image_memory::created(held_bytes(&frames));
+        image_memory::created();
         Self {
             id: ImageId(NEXT_IMAGE_ID.fetch_add(1, SeqCst)),
             scale_factor: 1.0,
             frames,
-            pixels: parking_lot::Mutex::new(Some(Arc::new(data))),
+            pixels: parking_lot::Mutex::new(Some(FramePixels::new(data))),
             restore: None,
             shared_tile: None,
         }
@@ -395,8 +409,8 @@ impl RenderImage {
     }
 
     pub(crate) fn uploaded(&self) {
-        if self.restore.is_some() && self.pixels.lock().take().is_some() {
-            image_memory::released_pixels(held_bytes(&self.frames));
+        if self.restore.is_some() {
+            self.pixels.lock().take();
         }
     }
 
@@ -407,13 +421,13 @@ impl RenderImage {
     pub fn into_frames(self: Arc<Self>) -> Option<SmallVec<[Frame; 1]>> {
         let image = Arc::into_inner(self)?;
         let pixels = image.pixels.lock().take()?;
-        image_memory::released_pixels(held_bytes(&image.frames));
-        Arc::into_inner(pixels)
+        let mut pixels = Arc::into_inner(pixels)?;
+        Some(std::mem::take(&mut pixels.frames))
     }
 
     pub fn bytes_in_memory(&self, frame_index: usize) -> Option<FrameBytes> {
         let pixels = self.pixels.lock().clone()?;
-        (frame_index < pixels.len()).then_some(FrameBytes {
+        (frame_index < pixels.frames.len()).then_some(FrameBytes {
             pixels,
             index: frame_index,
         })
@@ -457,7 +471,7 @@ impl RenderImage {
         }
         let pixels = self.restore.as_ref()?()?;
         (FrameInfo::of(&pixels) == self.frames).then(|| FrameBytes {
-            pixels: Arc::new(pixels),
+            pixels: FramePixels::new(pixels),
             index: frame_index,
         })
     }
@@ -491,10 +505,6 @@ impl RenderImage {
     }
 }
 
-fn held_bytes(frames: &[FrameInfo]) -> usize {
-    frames.iter().map(FrameInfo::bytes).sum()
-}
-
 /// Hydra patch: an image nobody holds any more leaves the windows' atlases
 /// (on each window's next draw) instead of staying there until the app calls
 /// `Window::drop_image`, which most call sites never did.
@@ -502,12 +512,7 @@ impl Drop for RenderImage {
     fn drop(&mut self) {
         // an image sharing a tile never had one of its own
         let id = self.shared_tile.is_none().then_some(self.id);
-        let held = if self.pixels.get_mut().is_some() {
-            held_bytes(&self.frames)
-        } else {
-            0
-        };
-        image_memory::dropped(id, self.frames.len(), held);
+        image_memory::dropped(id, self.frames.len());
     }
 }
 
@@ -581,8 +586,11 @@ pub(crate) mod image_memory {
         DROPPED.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn created(bytes: usize) {
+    pub(crate) fn created() {
         LIVE.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn made_pixels(bytes: usize) {
         LIVE_BYTES.fetch_add(bytes, Relaxed);
     }
 
@@ -591,9 +599,8 @@ pub(crate) mod image_memory {
     }
 
     /// `id`: the image's, when it may have tiles of its own in the atlases.
-    pub(crate) fn dropped(id: Option<ImageId>, frames: usize, bytes: usize) {
+    pub(crate) fn dropped(id: Option<ImageId>, frames: usize) {
         LIVE.fetch_sub(1, Relaxed);
-        released_pixels(bytes);
         let Some(id) = id else {
             return;
         };

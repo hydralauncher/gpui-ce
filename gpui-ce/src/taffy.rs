@@ -119,6 +119,8 @@ pub(crate) type IslandId = u32;
 const WINDOW_ISLAND: IslandId = 0;
 
 const MIN_NODES: usize = 64;
+const SPARE_ROOM_DIVISOR: usize = 8;
+const MAX_SPARE_FACTOR: usize = 4;
 const SPARE_KEPT_FOR: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
@@ -247,8 +249,9 @@ impl TaffyLayoutEngine {
     /// match the island's previous nodes keep their layout.
     pub(crate) fn begin_island(&mut self, island: IslandId) {
         let island_state = &mut self.islands[island as usize];
-        let expected = island_state.nodes.len() + island_state.nodes.len() / 8;
-        let fits = expected..=expected.max(MIN_NODES) * 4;
+        let count = island_state.nodes.len();
+        let expected = count + count / SPARE_ROOM_DIVISOR;
+        let fits = expected..=expected.max(MIN_NODES) * MAX_SPARE_FACTOR;
         let nodes = if fits.contains(&self.spare.capacity()) {
             std::mem::take(&mut self.spare)
         } else {
