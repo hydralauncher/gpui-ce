@@ -533,7 +533,10 @@ the GPU as NV12; this does the same.
   draw goes through the damage tracker; the next ones redraw the same
   rectangle with the instance buffers already uploaded, a third less work
   per picture. It returns false when the canvas doesn't hold that scene (a
-  resize, a lost device) or an atlas tile drawn over the video was given up.
+  resize, a lost device) or an atlas tile drawn in that rectangle was given
+  up or rewritten. The UI thread can do that during a draw, so the tiles are
+  checked again before the frame is presented; one that fails is dropped and
+  the next draw is a full one.
 
 ### Hover styles follow the hit test in every pass (2026-12-08)
 

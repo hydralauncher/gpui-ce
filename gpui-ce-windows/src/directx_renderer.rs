@@ -147,6 +147,45 @@ struct VideoScene {
     frame: Option<Frame>,
 }
 
+#[derive(Debug)]
+struct LostTile;
+
+impl std::fmt::Display for LostTile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an atlas tile of the kept scene was given up")
+    }
+}
+
+impl std::error::Error for LostTile {}
+
+fn draws_a_removed_tile(scene: &Scene, frame: Option<&Frame>, removed: &[AtlasTile]) -> bool {
+    if removed.is_empty() {
+        return false;
+    }
+    let is_redrawn = |area: Area| {
+        frame.is_none_or(|frame| {
+            let mut rects = frame.rects.iter();
+            rects.any(|rect| Area::from_rect(*rect).intersects(&area))
+        })
+    };
+    let has_group = scene
+        .filter_boundaries
+        .iter()
+        .any(|boundary| is_redrawn(group_output(boundary)));
+    let is_lost = |area: Area, tile: &AtlasTile| {
+        (has_group || is_redrawn(area))
+            && removed
+                .iter()
+                .any(|r| (r.texture_id, r.tile_id) == (tile.texture_id, tile.tile_id))
+    };
+    let mut monochrome = scene.monochrome_sprites.iter();
+    let mut subpixel = scene.subpixel_sprites.iter();
+    let mut polychrome = scene.polychrome_sprites.iter();
+    monochrome.any(|sprite| is_lost(monochrome_area(sprite), &sprite.tile))
+        || subpixel.any(|sprite| is_lost(subpixel_area(sprite), &sprite.tile))
+        || polychrome.any(|sprite| is_lost(polychrome_area(sprite), &sprite.tile))
+}
+
 /// Hydra patch (measuring only): `GPUI_STARTUP_STATS=1` prints when the renderer was made and
 /// when each of the first three frames entered the renderer, was submitted and was finished by
 /// the device (it waits for that), in milliseconds since the process started.
@@ -1288,26 +1327,26 @@ impl DirectXRenderer {
         let Some(mut video) = self.video_scene.take() else {
             return false;
         };
-        let is_drawn = !self.lost_a_tile_over_video(&video.scene)
-            && self
-                .draw_video(&mut video)
-                .context("Presenting a video")
-                .log_err()
-                .is_some();
+        let is_drawn = match self.draw_video(&mut video) {
+            Err(error) if error.is::<LostTile>() => false,
+            result => result.context("Presenting a video").log_err().is_some(),
+        };
         self.video_scene = Some(video);
         is_drawn
     }
 
     fn draw_video(&mut self, video: &mut VideoScene) -> Result<()> {
         let Some(frame) = &video.frame else {
-            self.draw_with(&video.scene, video.appearance, &[])?;
+            self.draw_with(&video.scene, video.appearance, None)?;
             video.frame = self.last_frame.take();
             return Ok(());
         };
+        self.check_tiles(&video.scene, Some(frame))?;
         let dirty = frame.dirty();
         self.is_uploaded = true;
         let result = self
             .render_frame(&video.scene, video.appearance, Some(frame), &[], &[])
+            .and_then(|()| self.check_tiles(&video.scene, Some(frame)))
             .and_then(|()| self.present(Some(&dirty)));
         self.is_uploaded = false;
         if result.is_ok() {
@@ -1320,28 +1359,14 @@ impl DirectXRenderer {
         result
     }
 
-    fn lost_a_tile_over_video(&self, scene: &Scene) -> bool {
-        self.atlas.with_removed_tiles(|removed| {
-            let is_lost = |bounds: Bounds<ScaledPixels>, tile: &AtlasTile| {
-                scene.surfaces.iter().any(|s| s.bounds.intersects(&bounds))
-                    && removed
-                        .iter()
-                        .any(|r| (r.texture_id, r.tile_id) == (tile.texture_id, tile.tile_id))
-            };
-            !removed.is_empty()
-                && (scene
-                    .monochrome_sprites
-                    .iter()
-                    .any(|s| is_lost(s.bounds, &s.tile))
-                    || scene
-                        .subpixel_sprites
-                        .iter()
-                        .any(|s| is_lost(s.bounds, &s.tile))
-                    || scene
-                        .polychrome_sprites
-                        .iter()
-                        .any(|s| is_lost(s.bounds, &s.tile)))
-        })
+    fn check_tiles(&self, scene: &Scene, frame: Option<&Frame>) -> Result<()> {
+        let is_lost = self
+            .atlas
+            .with_removed_tiles(|removed| draws_a_removed_tile(scene, frame, removed));
+        if is_lost {
+            return Err(LostTile.into());
+        }
+        Ok(())
     }
 
     pub(crate) fn draw(
@@ -1353,14 +1378,14 @@ impl DirectXRenderer {
             true => Vec::new(),
             false => self.atlas.take_removed_tiles(),
         };
-        self.draw_with(scene, background_appearance, &removed_tiles)
+        self.draw_with(scene, background_appearance, Some(&removed_tiles))
     }
 
     fn draw_with(
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
-        removed_tiles: &[AtlasTile],
+        removed_tiles: Option<&[AtlasTile]>,
     ) -> Result<()> {
         if self.skip_draws {
             // skip drawing this frame, we just recovered from a device lost event
@@ -1412,7 +1437,7 @@ impl DirectXRenderer {
                 self.width,
                 self.height,
                 self.atlas.removals(),
-                removed_tiles,
+                removed_tiles.unwrap_or_default(),
                 self.software,
                 self.software && !warp_backdrops(),
                 &overlays,
@@ -1464,6 +1489,10 @@ impl DirectXRenderer {
                 &overlays,
                 &overlay_clears,
             )
+            .and_then(|()| match removed_tiles {
+                Some(_) => Ok(()),
+                None => self.check_tiles(scene, frame.as_ref()),
+            })
             .and_then(|()| self.present(dirty.as_deref()));
         self.profile_mark("present");
         if let Some(profile) = &mut self.warp_profile {
