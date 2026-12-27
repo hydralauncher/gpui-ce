@@ -67,7 +67,7 @@ pub struct WindowsWindowState {
     pub last_visibility: Cell<Option<WindowVisibility>>,
     pub direct_manipulation: DirectManipulationHandler,
 
-    pub renderer: RefCell<DirectXRenderer>,
+    pub(crate) renderer: SharedRenderer,
     /// Set when the next `draw_window` call must be treated as a forced
     /// render. Used after a GPU device-lost recovery, where the next frame
     /// must both re-enable drawing (via `mark_drawable`) and bypass the GPUI
@@ -184,7 +184,7 @@ impl WindowsWindowState {
             last_reported_capslock: Cell::new(last_reported_capslock),
             hovered: Cell::new(hovered),
             last_visibility: Cell::new(None),
-            renderer: RefCell::new(renderer),
+            renderer: SharedRenderer::new(renderer),
             force_render_pending: Cell::new(false),
             cloaked_until: Cell::new(None),
             click_state,
@@ -1216,11 +1216,19 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.state
-            .renderer
-            .borrow_mut()
-            .draw(scene, self.state.background_appearance.get())
-            .log_err();
+        let has_presenters = self.state.renderer.has_presenters();
+        let appearance = self.state.background_appearance.get();
+        let mut renderer = self.state.renderer.borrow_mut();
+        let is_drawn = renderer.draw(scene, appearance).log_err().is_some();
+        renderer.keep_for_video((has_presenters && is_drawn).then_some((scene, appearance)));
+    }
+
+    fn video_presenter(&self) -> Option<WindowsVideoPresenter> {
+        let can_present = {
+            let renderer = self.state.renderer.borrow();
+            renderer.can_present_video() && renderer.is_multithread_protected()
+        };
+        can_present.then(|| self.state.renderer.video_presenter())
     }
 
     #[cfg(any(test, feature = "test-support"))]

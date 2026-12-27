@@ -504,6 +504,40 @@ the GPU as NV12; this does the same.
   `WindowsVideoSlot::clear` empties the slot, for a clip that changes to
   frames it paints itself (the home banner, when the GPU gives up).
 
+### Videos presented from a thread of their own (2026-12-26)
+
+- `src/platform/windows_video_frame.rs`, `src/platform.rs`, `src/window.rs`:
+  `Window::video_presenter` gives a `WindowsVideoPresenter`, whose
+  `present` draws the window's last scene again with the picture each
+  `WindowsVideoSlot` holds now, from any thread. A 30 fps trailer in Hydra
+  was late whenever the UI thread was busy for more than a frame (a library
+  reload, a page laid out again); its pictures now show on time through a UI
+  thread blocked for 400 ms. `None` where the renderer can't redraw a video
+  alone (software rendering, other platforms): `Window::request_present`
+  stays the way there, and after a `present` that returned false.
+- `../gpui-ce-windows/src/shared_renderer.rs`: the window's renderer behind
+  one lock for all windows, taken only while drawing (they share a device
+  context whose state a drawing sequence sets step by step). Layout and
+  paint never hold it. The renderer is made and dropped on the UI thread,
+  whose thread-local list of native layers it is in; what it holds are
+  Direct3D 11, DXGI and DirectComposition objects, which are free-threaded.
+  Lock order: drawing, then the atlas, then the device context's own.
+- `../gpui-ce-windows/src/directx_devices.rs`: the device context is
+  multithread protected (`ID3D11Multithread`), as the UI thread uploads atlas
+  tiles while a presenter draws. Without that interface (before Windows 10)
+  there is no presenter. A software (WARP) device is made as before and has no
+  presenter either.
+- `../gpui-ce-windows/src/directx_renderer.rs`: `present_video` draws from a
+  copy of the last scene (`Scene::copy_drawn_into`, kept only while a
+  presenter exists and the scene shows a slot). The first picture after a
+  draw goes through the damage tracker; the next ones redraw the same
+  rectangle with the instance buffers already uploaded, a third less work
+  per picture. It returns false when the canvas doesn't hold that scene (a
+  resize, a lost device) or an atlas tile drawn in that rectangle was given
+  up or rewritten. The UI thread can do that during a draw, so the tiles are
+  checked again before the frame is presented; one that fails is dropped and
+  the next draw is a full one.
+
 ### Hover styles follow the hit test in every pass (2026-12-08)
 
 - `src/elements/div.rs` (`compute_style_internal`): when the hitbox is

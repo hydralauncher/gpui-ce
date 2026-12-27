@@ -28,7 +28,9 @@ pub use windows_screen_capture::WindowsScreenCaptureFrame;
 #[cfg(target_os = "windows")]
 mod windows_video_frame;
 #[cfg(target_os = "windows")]
-pub use windows_video_frame::{VideoColorSpace, WindowsVideoFrame, WindowsVideoSlot};
+pub use windows_video_frame::{
+    VideoColorSpace, WindowsVideoFrame, WindowsVideoPresenter, WindowsVideoSlot,
+};
 
 #[cfg(all(target_os = "windows", feature = "screen-capture"))]
 pub(crate) type PlatformScreenCaptureFrame = WindowsScreenCaptureFrame;
@@ -1592,6 +1594,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn draw(&self, scene: &Scene);
     /// Asks the platform to request another frame soon. The default does nothing.
     fn schedule_frame(&self) {}
+    /// Hydra patch: presents this window's videos from another thread.
+    #[cfg(target_os = "windows")]
+    fn video_presenter(&self) -> Option<WindowsVideoPresenter> {
+        None
+    }
     /// Returns the atlas that stores the glyph and image textures for this window.
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     /// Returns whether the renderer supports subpixel (LCD) text antialiasing. macOS returns `false`.

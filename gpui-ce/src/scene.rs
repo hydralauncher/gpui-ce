@@ -196,6 +196,23 @@ impl OpacityGroup {
 }
 
 impl Scene {
+    /// Hydra patch: copies what a renderer reads of this finished scene into `copy`, reusing its
+    /// buffers.
+    pub fn copy_drawn_into(&self, copy: &mut Scene) {
+        copy.shadows.clone_from(&self.shadows);
+        copy.quads.clone_from(&self.quads);
+        copy.paths.clone_from(&self.paths);
+        copy.underlines.clone_from(&self.underlines);
+        copy.monochrome_sprites.clone_from(&self.monochrome_sprites);
+        copy.subpixel_sprites.clone_from(&self.subpixel_sprites);
+        copy.polychrome_sprites.clone_from(&self.polychrome_sprites);
+        copy.surfaces.clone_from(&self.surfaces);
+        copy.backdrop_filters.clone_from(&self.backdrop_filters);
+        copy.filter_boundaries.clone_from(&self.filter_boundaries);
+        copy.render_plan.clone_from(&self.render_plan);
+        copy.is_finished = self.is_finished;
+    }
+
     /// Hydra patch: paint what follows into an offscreen group that is
     /// composited once at `opacity` (times any per-primitive opacity around
     /// it), as a browser composites an element with `opacity`: overlapping

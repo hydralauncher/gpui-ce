@@ -4054,6 +4054,14 @@ impl Window {
         self.invalidator.wake_platform();
     }
 
+    /// Hydra patch: what presents the frame a [`crate::WindowsVideoSlot`] got from another
+    /// thread, so a busy UI thread doesn't hold a video up. `None` where the renderer can't
+    /// redraw a video alone (software rendering): use [`Window::request_present`].
+    #[cfg(target_os = "windows")]
+    pub fn video_presenter(&self) -> Option<crate::WindowsVideoPresenter> {
+        self.platform_window.video_presenter()
+    }
+
     /// Runs the callbacks scheduled with [`Window::on_next_frame`] and returns how many ran.
     ///
     /// Tests have no platform frame loop, so this runs the pending callbacks in place

@@ -97,6 +97,10 @@ impl DirectXAtlas {
         std::mem::take(&mut self.0.lock().atlas.backend.removed_tiles)
     }
 
+    pub(crate) fn with_removed_tiles<R>(&self, read: impl FnOnce(&[AtlasTile]) -> R) -> R {
+        read(&self.0.lock().atlas.backend.removed_tiles)
+    }
+
     /// Hydra patch: whether `tile` is a picture without a transparent pixel.
     pub(crate) fn is_opaque(&self, tile: &AtlasTile) -> bool {
         self.0
