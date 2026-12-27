@@ -59,7 +59,7 @@ pub struct ScenePlanRequirements {
 }
 
 /// A compiled scene command stream, built by [`Scene::finish`] and shared by every renderer.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ScenePlan {
     // Retain this allocation across `Scene::clear`/`Scene::finish`; scenes are rebuilt every frame.
     pub(super) commands: Vec<RenderCommand>,

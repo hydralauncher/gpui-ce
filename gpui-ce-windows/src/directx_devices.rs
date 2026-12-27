@@ -11,7 +11,7 @@ use windows::Win32::{
         Direct3D11::{
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG, D3D11_CREATE_DEVICE_FLAG,
             D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, D3D11_SDK_VERSION,
-            D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+            D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
         },
         Dxgi::{
             CreateDXGIFactory2, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE,
@@ -342,6 +342,15 @@ fn extra_device_flags(is_software: bool) -> D3D11_CREATE_DEVICE_FLAG {
     }
 }
 
+fn multithread(device: &ID3D11Device) -> Option<ID3D11Multithread> {
+    unsafe { device.GetImmediateContext() }.ok()?.cast().ok()
+}
+
+pub(crate) fn is_multithread_protected(device: &ID3D11Device) -> bool {
+    multithread(device)
+        .is_some_and(|multithread| unsafe { multithread.GetMultithreadProtected() }.as_bool())
+}
+
 #[inline]
 fn get_device(
     adapter: &IDXGIAdapter1,
@@ -372,6 +381,13 @@ fn get_device(
         )?;
     }
     let device = device.context("D3D11CreateDevice returned no device")?;
+    if !is_software_adapter(adapter)
+        && let Some(multithread) = multithread(&device)
+    {
+        unsafe {
+            let _ = multithread.SetMultithreadProtected(true);
+        }
+    }
     // FL11.0/11.1 guarantees the compute/raw-buffer capabilities required by the SM5 DXBC
     // artifacts, so no legacy D3D10.x optional-feature probe is needed here.
     Ok(device)

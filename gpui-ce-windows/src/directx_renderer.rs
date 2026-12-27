@@ -136,6 +136,15 @@ pub(crate) struct DirectXRenderer {
     overlay_hash: u64,
     /// Hydra patch: where the last frame drew them (cleared to the canvas again first).
     overlay_rects: SmallVec<[RECT; 8]>,
+    video_scene: Option<VideoScene>,
+    last_frame: Option<Frame>,
+    is_uploaded: bool,
+}
+
+struct VideoScene {
+    scene: Scene,
+    appearance: WindowBackgroundAppearance,
+    frame: Option<Frame>,
 }
 
 /// Hydra patch (measuring only): `GPUI_STARTUP_STATS=1` prints when the renderer was made and
@@ -815,6 +824,9 @@ impl DirectXRenderer {
             overlay_marked: false,
             overlay_hash: 0,
             overlay_rects: SmallVec::new(),
+            video_scene: None,
+            last_frame: None,
+            is_uploaded: false,
         })
     }
 
@@ -861,6 +873,9 @@ impl DirectXRenderer {
             overlay_marked: false,
             overlay_hash: 0,
             overlay_rects: SmallVec::new(),
+            video_scene: None,
+            last_frame: None,
+            is_uploaded: false,
         })
     }
 
@@ -1235,10 +1250,117 @@ impl DirectXRenderer {
         Ok(())
     }
 
+    pub(crate) fn can_present_video(&self) -> bool {
+        self.damage_enabled && !self.software
+    }
+
+    pub(crate) fn is_multithread_protected(&self) -> bool {
+        self.devices
+            .as_ref()
+            .is_some_and(|devices| is_multithread_protected(&devices.device))
+    }
+
+    pub(crate) fn keep_for_video(&mut self, drawn: Option<(&Scene, WindowBackgroundAppearance)>) {
+        let drawn = drawn.filter(|(scene, _)| {
+            scene
+                .surfaces
+                .iter()
+                .any(|surface| matches!(surface.source, gpui::SurfaceSource::WindowsVideoSlot(_)))
+        });
+        let Some((scene, appearance)) = drawn else {
+            self.video_scene = None;
+            return;
+        };
+        let kept = self.video_scene.get_or_insert_with(|| VideoScene {
+            scene: Scene::default(),
+            appearance,
+            frame: None,
+        });
+        scene.copy_drawn_into(&mut kept.scene);
+        kept.appearance = appearance;
+        kept.frame = None;
+    }
+
+    pub(crate) fn present_video(&mut self) -> bool {
+        if self.skip_draws || !self.damage.is_valid() || !self.can_present_video() {
+            return false;
+        }
+        let Some(mut video) = self.video_scene.take() else {
+            return false;
+        };
+        let is_drawn = !self.lost_a_tile_over_video(&video.scene)
+            && self
+                .draw_video(&mut video)
+                .context("Presenting a video")
+                .log_err()
+                .is_some();
+        self.video_scene = Some(video);
+        is_drawn
+    }
+
+    fn draw_video(&mut self, video: &mut VideoScene) -> Result<()> {
+        let Some(frame) = &video.frame else {
+            self.draw_with(&video.scene, video.appearance, &[])?;
+            video.frame = self.last_frame.take();
+            return Ok(());
+        };
+        let dirty = frame.dirty();
+        self.is_uploaded = true;
+        let result = self
+            .render_frame(&video.scene, video.appearance, Some(frame), &[], &[])
+            .and_then(|()| self.present(Some(&dirty)));
+        self.is_uploaded = false;
+        if result.is_ok() {
+            self.presented.push_front(Some(dirty));
+            self.presented.truncate(BUFFER_COUNT - 1);
+        } else {
+            self.damage.invalidate();
+            self.presented.clear();
+        }
+        result
+    }
+
+    fn lost_a_tile_over_video(&self, scene: &Scene) -> bool {
+        self.atlas.with_removed_tiles(|removed| {
+            let is_lost = |bounds: Bounds<ScaledPixels>, tile: &AtlasTile| {
+                scene.surfaces.iter().any(|s| s.bounds.intersects(&bounds))
+                    && removed
+                        .iter()
+                        .any(|r| (r.texture_id, r.tile_id) == (tile.texture_id, tile.tile_id))
+            };
+            !removed.is_empty()
+                && (scene
+                    .monochrome_sprites
+                    .iter()
+                    .any(|s| is_lost(s.bounds, &s.tile))
+                    || scene
+                        .subpixel_sprites
+                        .iter()
+                        .any(|s| is_lost(s.bounds, &s.tile))
+                    || scene
+                        .polychrome_sprites
+                        .iter()
+                        .any(|s| is_lost(s.bounds, &s.tile)))
+        })
+    }
+
     pub(crate) fn draw(
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
+    ) -> Result<()> {
+        let removed_tiles = match self.skip_draws {
+            true => Vec::new(),
+            false => self.atlas.take_removed_tiles(),
+        };
+        self.draw_with(scene, background_appearance, &removed_tiles)
+    }
+
+    fn draw_with(
+        &mut self,
+        scene: &Scene,
+        background_appearance: WindowBackgroundAppearance,
+        removed_tiles: &[AtlasTile],
     ) -> Result<()> {
         if self.skip_draws {
             // skip drawing this frame, we just recovered from a device lost event
@@ -1248,6 +1370,7 @@ impl DirectXRenderer {
             self.presented.clear();
             return Ok(());
         }
+        self.last_frame = None;
         let opaque = background_appearance.is_opaque();
         if self.last_opaque != Some(opaque) {
             self.last_opaque = Some(opaque);
@@ -1289,15 +1412,12 @@ impl DirectXRenderer {
                 self.width,
                 self.height,
                 self.atlas.removals(),
-                &self.atlas.take_removed_tiles(),
+                removed_tiles,
                 self.software,
                 self.software && !warp_backdrops(),
                 &overlays,
             )
         } else {
-            // nothing reads them: a rewritten tile (an animation's frame) would add one per
-            // frame
-            drop(self.atlas.take_removed_tiles());
             Damage::Full
         };
         let frame = match damage {
@@ -1397,6 +1517,7 @@ impl DirectXRenderer {
             }
             stats.report(self.width, self.height, self.software);
         }
+        self.last_frame = frame.filter(|frame| frame.shift.is_none());
         result
     }
 
@@ -1430,7 +1551,9 @@ impl DirectXRenderer {
         };
         self.pre_draw()?;
 
-        self.upload_scene_buffers(scene)?;
+        if !self.is_uploaded {
+            self.upload_scene_buffers(scene)?;
+        }
         self.profile_mark("upload");
 
         let requirements = scene.render_plan().requirements();
@@ -2294,6 +2417,9 @@ impl DirectXRenderer {
     }
 
     fn upload_scene_buffers(&mut self, scene: &Scene) -> Result<()> {
+        if let Some(video) = &mut self.video_scene {
+            video.frame = None;
+        }
         let devices = self.devices.as_ref().context("devices missing")?;
 
         if !scene.shadows.is_empty() {

@@ -102,6 +102,26 @@ impl WindowsVideoSlot {
     }
 }
 
+/// Presents a window's videos from any thread ([`crate::Window::video_presenter`]).
+///
+/// Hydra patch.
+#[derive(Clone)]
+pub struct WindowsVideoPresenter(Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl WindowsVideoPresenter {
+    /// A presenter that calls `present`.
+    pub fn new(present: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(present))
+    }
+
+    /// Draws the window's last scene again with the frame each [`WindowsVideoSlot`] in it holds
+    /// now. False when only the UI thread can draw next, with
+    /// [`crate::Window::request_present`].
+    pub fn present(&self) -> bool {
+        (self.0)()
+    }
+}
+
 impl std::fmt::Debug for WindowsVideoSlot {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter

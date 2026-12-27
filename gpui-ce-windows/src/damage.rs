@@ -1469,6 +1469,10 @@ impl DamageTracker {
         self.valid = false;
     }
 
+    pub(crate) fn is_valid(&self) -> bool {
+        self.valid
+    }
+
     /// The damage of `scene` against the last frame computed here. `atlas_removals`: times the
     /// atlas was cleared; `removed_tiles`: atlas tiles removed or rewritten since the last
     /// frame (a sprite drawing one of their ids may show other pixels). `software`: WARP (rectangles merge
