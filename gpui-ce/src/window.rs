@@ -1388,6 +1388,17 @@ impl Hitbox {
             )
     }
 
+    /// Hydra patch: where the hitbox shows in the window: its bounds, through
+    /// the element transform it was inserted in (the box around it when that
+    /// one rotates).
+    pub fn window_bounds(&self) -> Bounds<Pixels> {
+        self.inverse_transform
+            .and_then(|inverse| inverse.inverse())
+            .map_or(self.bounds, |transform| {
+                transform.apply_to_bounds(self.bounds)
+            })
+    }
+
     /// Returns whether the mouse is over this hitbox, for hover styles and mouse handlers.
     ///
     /// This returns `false` when a hitbox in front of this one blocks the mouse,
@@ -3314,6 +3325,46 @@ impl ContentMask<Pixels> {
             fade_out: self.fade_out.scale(factor),
             fade_start: self.fade_start.scale(factor),
         }
+    }
+}
+
+#[cfg(test)]
+mod hitbox_tests {
+    use super::*;
+
+    fn hitbox(transform: Option<TransformationMatrix>) -> Hitbox {
+        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(40.)));
+        Hitbox {
+            id: HitboxId(0),
+            bounds,
+            content_mask: ContentMask {
+                bounds,
+                ..Default::default()
+            },
+            behavior: HitboxBehavior::Normal,
+            fragments: None,
+            tags: Vec::new(),
+            inverse_transform: transform.and_then(|transform| transform.inverse()),
+        }
+    }
+
+    #[test]
+    fn window_bounds_follow_the_element_transform() {
+        assert_eq!(hitbox(None).window_bounds(), hitbox(None).bounds);
+
+        // twice as large, then 100px to the right
+        let moved = hitbox(Some(TransformationMatrix {
+            rotation_scale: [[2., 0.], [0., 2.]],
+            translation: [100., 0.],
+        }));
+        let bounds = moved.window_bounds();
+        assert_eq!(
+            bounds,
+            Bounds::new(point(px(120.), px(40.)), size(px(200.), px(80.)))
+        );
+        // a point is in both or in neither
+        assert!(moved.contains(&bounds.center()));
+        assert!(!moved.contains(&point(px(110.), px(50.))));
     }
 }
 

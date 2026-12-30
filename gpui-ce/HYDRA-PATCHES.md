@@ -1339,8 +1339,9 @@ element was clicked without touching its `on_click` listeners (Hydra Neo's
 analytics). `cx.set_click_observer(Some(observer))` installs a plain `fn`,
 `None` clears it. The observer gets the clicked element's own `ElementId` (the
 last one of its global id, borrowed), the `ClickEvent` (mouse or keyboard), the
-element's bounds in the window (2026-12-30: with the event's position, where on
-the element the click was), a shared `Window` and the `App`.
+element's bounds in the window, through its transforms (2026-12-30,
+`Hitbox::window_bounds`: with the event's position, where on the element the
+click was), a shared `Window` and the `App`.
 
 - It runs once per clicked element, before the element's listeners, which may
   remove the element or close the window. Only for elements with click

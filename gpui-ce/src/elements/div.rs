@@ -2381,7 +2381,7 @@ pub(crate) type ClickListener = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 
 fn observe_click(
     global_id: &GlobalElementId,
     event: &ClickEvent,
-    bounds: Bounds<Pixels>,
+    hitbox: &Hitbox,
     window: &Window,
     cx: &mut App,
 ) {
@@ -2393,6 +2393,7 @@ fn observe_click(
         return;
     };
     let propagate_event = cx.propagate_event;
+    let bounds = hitbox.window_bounds();
     observer(&ClickObservation { id, event, bounds }, window, cx);
     // The observer must not change the event's dispatch state.
     cx.propagate_event = propagate_event;
@@ -4203,7 +4204,7 @@ impl Interactivity {
                                     });
 
                                     if let Some(id) = &observed_id {
-                                        observe_click(id, &click_event, hitbox.bounds, window, cx);
+                                        observe_click(id, &click_event, &hitbox, window, cx);
                                     }
                                     for listener in &click_listeners {
                                         listener(&click_event, window, cx);
@@ -4254,13 +4255,7 @@ impl Interactivity {
                                 match btn {
                                     MouseButton::Left => {
                                         if let Some(id) = &observed_id {
-                                            observe_click(
-                                                id,
-                                                &mouse_click,
-                                                hitbox.bounds,
-                                                window,
-                                                cx,
-                                            );
+                                            observe_click(id, &mouse_click, &hitbox, window, cx);
                                         }
                                         for listener in &click_listeners {
                                             listener(&mouse_click, window, cx);
