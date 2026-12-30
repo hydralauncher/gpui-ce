@@ -2378,7 +2378,13 @@ pub(crate) type PinchListener =
 pub(crate) type ClickListener = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
 /// Hydra patch: tells the app's click observer about a click (see [`App::set_click_observer`]).
-fn observe_click(global_id: &GlobalElementId, event: &ClickEvent, window: &Window, cx: &mut App) {
+fn observe_click(
+    global_id: &GlobalElementId,
+    event: &ClickEvent,
+    bounds: Bounds<Pixels>,
+    window: &Window,
+    cx: &mut App,
+) {
     // Copied out, so the observer can replace or clear itself.
     let Some(observer) = cx.click_observer else {
         return;
@@ -2387,7 +2393,7 @@ fn observe_click(global_id: &GlobalElementId, event: &ClickEvent, window: &Windo
         return;
     };
     let propagate_event = cx.propagate_event;
-    observer(&ClickObservation { id, event }, window, cx);
+    observer(&ClickObservation { id, event, bounds }, window, cx);
     // The observer must not change the event's dispatch state.
     cx.propagate_event = propagate_event;
 }
@@ -4197,7 +4203,7 @@ impl Interactivity {
                                     });
 
                                     if let Some(id) = &observed_id {
-                                        observe_click(id, &click_event, window, cx);
+                                        observe_click(id, &click_event, hitbox.bounds, window, cx);
                                     }
                                     for listener in &click_listeners {
                                         listener(&click_event, window, cx);
@@ -4248,7 +4254,13 @@ impl Interactivity {
                                 match btn {
                                     MouseButton::Left => {
                                         if let Some(id) = &observed_id {
-                                            observe_click(id, &mouse_click, window, cx);
+                                            observe_click(
+                                                id,
+                                                &mouse_click,
+                                                hitbox.bounds,
+                                                window,
+                                                cx,
+                                            );
                                         }
                                         for listener in &click_listeners {
                                             listener(&mouse_click, window, cx);
