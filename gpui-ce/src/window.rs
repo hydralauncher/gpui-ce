@@ -3332,8 +3332,22 @@ impl ContentMask<Pixels> {
 mod hitbox_tests {
     use super::*;
 
+    /// The element where it was laid out.
+    const LAYOUT: Bounds<Pixels> = Bounds {
+        origin: Point {
+            x: px(10.),
+            y: px(20.),
+        },
+        size: Size {
+            width: px(100.),
+            height: px(40.),
+        },
+    };
+    const SCALE: f32 = 2.;
+    const MOVED_RIGHT: f32 = 100.;
+
     fn hitbox(transform: Option<TransformationMatrix>) -> Hitbox {
-        let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(40.)));
+        let bounds = LAYOUT;
         Hitbox {
             id: HitboxId(0),
             bounds,
@@ -3350,21 +3364,23 @@ mod hitbox_tests {
 
     #[test]
     fn window_bounds_follow_the_element_transform() {
-        assert_eq!(hitbox(None).window_bounds(), hitbox(None).bounds);
+        assert_eq!(hitbox(None).window_bounds(), LAYOUT);
 
-        // twice as large, then 100px to the right
+        // larger, then to the right
         let moved = hitbox(Some(TransformationMatrix {
-            rotation_scale: [[2., 0.], [0., 2.]],
-            translation: [100., 0.],
+            rotation_scale: [[SCALE, 0.], [0., SCALE]],
+            translation: [MOVED_RIGHT, 0.],
         }));
         let bounds = moved.window_bounds();
-        assert_eq!(
-            bounds,
-            Bounds::new(point(px(120.), px(40.)), size(px(200.), px(80.)))
+        let origin = point(
+            LAYOUT.origin.x * SCALE + px(MOVED_RIGHT),
+            LAYOUT.origin.y * SCALE,
         );
+        let size = LAYOUT.size.map(|side| side * SCALE);
+        assert_eq!(bounds, Bounds::new(origin, size));
         // a point is in both or in neither
         assert!(moved.contains(&bounds.center()));
-        assert!(!moved.contains(&point(px(110.), px(50.))));
+        assert!(!moved.contains(&LAYOUT.center()));
     }
 }
 

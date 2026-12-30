@@ -4200,7 +4200,7 @@ impl Interactivity {
 
                                     let click_event = ClickEvent::Keyboard(KeyboardClickEvent {
                                         button,
-                                        bounds: hitbox.bounds,
+                                        bounds: hitbox.window_bounds(),
                                     });
 
                                     if let Some(id) = &observed_id {
