@@ -1388,6 +1388,17 @@ impl Hitbox {
             )
     }
 
+    /// Hydra patch: where the hitbox shows in the window: its bounds, through
+    /// the element transform it was inserted in (the box around it when that
+    /// one rotates).
+    pub fn window_bounds(&self) -> Bounds<Pixels> {
+        self.inverse_transform
+            .and_then(|inverse| inverse.inverse())
+            .map_or(self.bounds, |transform| {
+                transform.apply_to_bounds(self.bounds)
+            })
+    }
+
     /// Returns whether the mouse is over this hitbox, for hover styles and mouse handlers.
     ///
     /// This returns `false` when a hitbox in front of this one blocks the mouse,
@@ -3314,6 +3325,62 @@ impl ContentMask<Pixels> {
             fade_out: self.fade_out.scale(factor),
             fade_start: self.fade_start.scale(factor),
         }
+    }
+}
+
+#[cfg(test)]
+mod hitbox_tests {
+    use super::*;
+
+    /// The element where it was laid out.
+    const LAYOUT: Bounds<Pixels> = Bounds {
+        origin: Point {
+            x: px(10.),
+            y: px(20.),
+        },
+        size: Size {
+            width: px(100.),
+            height: px(40.),
+        },
+    };
+    const SCALE: f32 = 2.;
+    const MOVED_RIGHT: f32 = 100.;
+
+    fn hitbox(transform: Option<TransformationMatrix>) -> Hitbox {
+        let bounds = LAYOUT;
+        Hitbox {
+            id: HitboxId(0),
+            bounds,
+            content_mask: ContentMask {
+                bounds,
+                ..Default::default()
+            },
+            behavior: HitboxBehavior::Normal,
+            fragments: None,
+            tags: Vec::new(),
+            inverse_transform: transform.and_then(|transform| transform.inverse()),
+        }
+    }
+
+    #[test]
+    fn window_bounds_follow_the_element_transform() {
+        assert_eq!(hitbox(None).window_bounds(), LAYOUT);
+
+        // larger, then to the right
+        let moved = hitbox(Some(TransformationMatrix {
+            rotation_scale: [[SCALE, 0.], [0., SCALE]],
+            translation: [MOVED_RIGHT, 0.],
+        }));
+        let bounds = moved.window_bounds();
+        let origin = point(
+            LAYOUT.origin.x * SCALE + px(MOVED_RIGHT),
+            LAYOUT.origin.y * SCALE,
+        );
+        let size = LAYOUT.size.map(|side| side * SCALE);
+        assert_eq!(bounds, Bounds::new(origin, size));
+        // a point is in both or in neither
+        assert!(moved.contains(&bounds.center()));
+        assert!(!moved.contains(&LAYOUT.center()));
     }
 }
 

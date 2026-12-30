@@ -521,6 +521,9 @@ pub struct ClickObservation<'a> {
     pub id: &'a ElementId,
     /// The click that the element's listeners are about to receive.
     pub event: &'a ClickEvent,
+    /// Where the element shows in the window, through its transforms: with the event's
+    /// position, where on it the click was.
+    pub bounds: Bounds<Pixels>,
 }
 
 /// Hydra patch: sees the app's clicks. Install it with [`App::set_click_observer`].
